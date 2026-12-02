@@ -46,7 +46,7 @@
 - 🌐 **国际版**：`core-normal.traeapi.us`，直接 HTTP，不依赖桌面版
 - 🇨🇳 **国内版**：`api.trae.com.cn`，沿用成熟链路
 - 🔁 **自动换区**：按模型归属自动路由，显式 `?realm=` / `X-Realm` 永远优先
-- 🧠 **模型目录**：国内 25 个 / 国际 10 个（以当前目录快照为准），保留官方展示名、上下文、最大输出、思考档位
+- 🧠 **模型目录**：数量以各区目录快照为准，保留官方展示名、上下文、最大输出、思考档位
 - 🔒 **升级模型标记**：Claude Opus/Sonnet、GPT-6/GPT-5.5 等返回 `upgrade_required=true`，不会伪装成“风控”
 
 ### 账号与稳定性
@@ -183,6 +183,27 @@ curl "http://127.0.0.1:8791/v1/models?realm=cn"
 
 ---
 
+### 本机网页搜索
+
+网关固定使用 TRAE 国际版（`intl`）账号池调用原生网页搜索接口 `/api/ide/v1/web_search`。请求网关时，`Authorization` 使用看板里已启用的网关 API Key。网关按 Key 的账号与账号组限制选择国际账号。
+
+```powershell
+$gatewayKey = [System.Net.NetworkCredential]::new('', (Read-Host '网关 API Key' -AsSecureString)).Password
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8791/v1/web_search' `
+  -Headers @{ Authorization = "Bearer $gatewayKey" } -ContentType 'application/json' `
+  -Body (@{ query = 'Python pathlib documentation'; count = 3 } | ConvertTo-Json -Compress)
+```
+
+接口仅接受从本网关回环地址发来的请求。`query` 为 1 到 500 个字符，`count` 可省略，默认为 5，允许 1 到 10。响应包含 `query` 和 `results`，结果项包含 `title`、`url`、`snippet`。没有可用的 TRAE 国际账号时返回 `503`。
+
+`/v1/web_fetch` 对网页和浏览器资源都先直连。连接或下载响应体超时、中断时，在同一时间预算内，通过 `http://127.0.0.1:10808` 重试失败的请求一次。网页返回的 HTTP 错误直接报告。可用 `TRAE_WEB_FETCH_PROXY` 指定其他 HTTP CONNECT 代理。将该变量设置为空字符串可关闭代理重试。网关在连接前检查目标的公网地址，重定向后也会重新检查。
+
+请求中的 `return_format` 可选 `text`（网关默认）或 `markdown`。响应的 `format` 字段标明正文格式。本机 `webReader` 默认请求 `markdown`。请求中另可传 `render: true`（仅认 JSON `true`）：目标返回 `401`/`403`/`429` 时改用 Playwright 整页渲染再提取正文；默认不传则这些状态直接按 `502` 报告，不会在请求路径上启动浏览器。渲染依赖缺失时返回渲染层的错误信息。
+
+接口读取 HTML、纯文本、Markdown、JSON 和常见 XML 订阅源，支持 gzip 与 deflate。HTML 内页优先匹配站点规则和语义正文。无匹配时，可用 Readability 从段落中识别正文。对只返回导航或加载提示的页面，会尝试从页面现成数据提取正文，或用本地 Chromium 渲染后再提取。响应传输体和解压结果各限 2 MiB，输出超过 10 万字符时会标记截断。PDF 等二进制文档返回 `415`。
+
+可用 `python -m pip install -r requirements-web-fetch.txt` 安装增强依赖，再用 `python -m playwright install chromium` 安装浏览器。站点规则默认读取相邻项目 `simpread/src/website_list.json`，也可用 `TRAE_WEB_FETCH_SITE_RULES` 指定文件。支持标签、属性和简单选择器，简悦插件及自定义 JavaScript 规则需逐条移植。缺少依赖时使用已有静态解析，`TRAE_WEB_FETCH_RENDER=0` 可关闭本地渲染。
+
 ## 🔀 Qoder CN 中转（可选）
 
 除 Trae 双区外，网关还可以把 **Qoder CN** 当作第三个上游，与 Trae 并列共用
@@ -232,26 +253,22 @@ curl http://127.0.0.1:8791/v1/chat/completions \
 
 ## 🧭 国际版模型与额度
 
-国际版 `/v1/models` 当前目录 10 个，其中 6 个 Free 可用：
+先在 Trae 国际版客户端打开模型列表，让客户端刷新本机缓存。在仓库根目录执行以下命令，预览并导出国际版快照。
 
-| 模型 | 状态 |
-|---|---|
-| Gemini-3.1-Pro-Preview | ✅ Free |
-| Gemini-3-Flash-Preview | ✅ Free |
-| Gemini-2.5-Pro | ✅ Free |
-| Gemini-2.5-Flash | ✅ Free |
-| Kimi-K2-0905 | ✅ Free |
-| Grok-4 | ✅ Free |
-| Claude-Opus-4.7 | ⬆️ 需升级 |
-| Claude-Sonnet-4.6 | ⬆️ 需升级 |
-| GPT-5.5 | ⬆️ 需升级 |
-| GPT-6-Astra | ⬆️ 需升级 |
+```powershell
+python -X utf8 _refresh_catalog.py --realm intl --dry-run
+python -X utf8 _refresh_catalog.py --realm intl
+```
 
-官方免费额度用尽时返回 `4008 quota exceeded`，网关统一转成 **HTTP 429** + `Retry-After: 60`，不会冷却账号，也不会伪装成 4015 风控。
+脚本从 `%APPDATA%\Trae\User\globalStorage\state.vscdb` 读取模型目录并更新 `trae_catalog_intl.json`。用国际版或未绑定区域的 API Key 查询 `GET /v1/models?realm=intl`，缓存过期后即可看到新清单。若部署使用镜像内的快照，更新后重新构建并部署镜像。
+
+实际可选模型以账号在 Trae 客户端显示的权限为准。
+
+官方免费额度用尽时返回 `4008 quota exceeded`。网关结束当前请求并返回 **HTTP 429** 和 `Retry-After: 7200`。接下来的 2 小时内，选号会跳过这个账号的该模型，其他模型仍可使用。冷却期间再次收到额度错误时，`Retry-After` 显示剩余秒数。
 
 `§http
 HTTP/1.1 429 Too Many Requests
-Retry-After: 60
+Retry-After: 7200
 
 {
   "error": {

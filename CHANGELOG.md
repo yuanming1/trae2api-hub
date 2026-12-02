@@ -1,3 +1,28 @@
+## [Unreleased]
+
+### 新增功能
+
+- 新增 New API 兼容积分接口 `GET /api/usage/token`（尾斜杠同义）。默认复用 `/credits/summary` 本地快照，映射为 `data.total_available` / `total_used` / `total_granted` / `unlimited_quota`；快照超过 1 小时只放行一次 `/accounts/credits` 逐账号强刷，鉴权沿用现有 API Key / 面板会话。
+- 新增 New API 余额换算所需的公开只读 `GET /api/status`，固定返回 `data.quota_per_unit: 1`，避免 Trae 积分被再次换算截断。
+
+### 修复
+
+- 签到与福利中心：四张卡片此前没有一张在显示真实数据。连续签到天数在后端写死为 0；积分余额只认 `remain/balance`，读不到上游真实的 `total_balance` 而一律判「未知」；「Pro 福利包」是 Qoder 看板遗留，Trae 并无此物，卡片恒为「待确认」；`/diag/vm` 是不带 `is_vm` 的空壳，看板把「无数据」渲染成「物理机」。
+- 积分余额按上游 `ide_user_ent_usage` 解析 `total_balance` 与 `usage_summary`（包内 `credits_limit − usage.credits_amount` 之和与之对账一致）。落盘快照判「未知」而账号当前权益可解析时以后者为准；国际版美元计费账号如实标「不适用」，不再显示成 0。
+- 连续签到：`checkin_credits/status` 不返回历史，签到日取上游「签到奖励」包发放日与本地记录的并集，日界按北京时间。签到结果统一回写 `extra.checkin`，连续天数跨重启保留。
+- 「Pro 福利包」卡片改为「今日签到」；「仅领 Pro 福利包」按钮改为「仅刷新权益余额」，如实描述 `/tasks/travel` 实际做的事，其 `ok` 不再写死为 `true`。
+- 虚拟化检测恢复本机交叉校验。`vmbus.sys` 不再单独作为虚拟机依据（开启 Hyper-V / VBS 的物理机会被误判为 Hyper-V 虚拟机）；Linux 补充 DMI 与 hypervisor 标志。页面先于网关进程更新时提示「需重启网关」，不默认任何结论。
+- 签到任务写入签到流水，`/accounts/activity` 返回 `summary`；`/accounts/credits/grants` 列出真实福利积分包（此前恒为空数组）。
+- SOLO 流式出口遇到请求里未声明的工具名（服务端内置工具或模型臆造）不再整条 502 `SOLO returned a tool outside the requested tools`。按 OpenAI 语义照常透传 `tool_calls` 并记 WARN（含越界名与请求声明集），由客户端回 tool not found 让模型自纠；此前正文、reasoning 与其它合法调用一并丢失，且与非流式 `trae_solo_chat` 出口不一致。`arguments` 不完整、`finish_reason` 非 `stop` 的结构性校验保持 fail-closed。
+- `open_upstream` 同步抛出的非终态 `UpstreamStatus(400, detail)` 在 `/v1/messages`、`/v1/responses` 与 chat 主链路上掉进泛型 `except`，变成 **502 `upstream unreachable: upstream status 400`**，detail 既不回客户端也不进 `usage.jsonl`。实测一夜 162 条此类记录（全部 `deepseek-v4.1-flash`，`elapsed_ms` 中位 14ms = 本地拒绝），真身是会话里一张 SOLO 不接受的图片（`SoloImageError`：外链 / 非用户消息 / 超 5MB），图留在历史里之后每轮都挂；同一错误走 `_handle_agent_solo` 却能正确回 400 + 原文。新增 `Handler._upstream_status_error`，三处调用点在 `TerminalProviderError` 之后接住它：按真实状态码返回、`record_error` 记 detail、本地校验文案标 `invalid_request_error` 而非 upstream。
+- SOLO 回灌历史时剔掉引用了本次请求未声明工具的 `assistant.tool_calls` 及其 `tool` 回执（记 WARN）。这是防御性清理：真实上游直连 A/B 证明它**接受**带陌生工具名的历史，所以此前"陌生工具名回灌 → 上游 4001"的推断不成立，该过滤不是 162 条 502 的解药（上一条才是）。只在请求声明了 `tools` 时过滤，未声明的保持原样；剔掉后 `index` 重编，只有越界调用、无正文的 assistant 消息整条略去。
+
+### 验证
+
+- 新增 `test_issue_checkin_center.py` / `test_issue_checkin_center.js` 与 HTTP 层回归并纳入 CI。夹具取自实测响应的裁剪版，不含真实账号标识；未使用真实账号触发签到。
+- `_test_trae.py` [6] 新增 SOLO 流式未声明工具名透传回归。
+- 新增 `test_issue_solo_stray_tool.py`（纳入 CI）：真实 `ThreadingHTTPServer` + 真实 Handler，只换假上游吐出越界工具名，覆盖 `/v1/messages` 流式 / 带正文 / 非流式、`/v1/responses`、`/v1/chat/completions`（compact 别名进守卫、目录名短路到 `_handle_agent_solo`）。同一用例对旧守卫跑：非流式收到的正是线上原文 `上游瞬时故障 (HTTP 502)…SOLO returned a tool outside the requested tools`，且 502 被判为瞬时故障触发同账号自动重试；流式则 200 开流后中途断掉。另覆盖回灌过滤：混合历史只剔越界调用与回执、`index` 重编、合法往返原样、未声明 `tools` 不过滤、`/v1/chat/completions` 与 `/v1/messages` 发给上游的报文不含陌生名；以及本地校验拒绝：`/v1/messages`、`/v1/responses`、chat 别名三路的坏图片均回 400 + 原文并记入 `record_error`、不触上游，目录名对照路保持不变。`deepseek-v4.1-flash` 真实链路：基线 / 污染历史 / 3.2MB 大请求均 200，直连上游对带陌生工具名的历史同样 200。
+
 ## [1.7.2] - 2026-11-23
 
 ### 修复
