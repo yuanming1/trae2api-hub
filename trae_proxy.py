@@ -12231,9 +12231,75 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=wall, fp=fp, account=account.uid,
                          effort=usage_ctx.get("effort"),
                          effort_requested=usage_ctx.get("effort_requested"),
+                         solo_timing=usage_ctx.get("solo_timing"),
                          key_id=self._key_id_for_usage(),
                          realm_reason=usage_ctx.get("realm_reason", ""))
             return self._json(200, result)
+
+    def _local_web_payload(self, tool_name):
+        # Public web egress stays local and requires an enabled API key.
+        self.key_entry = None
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            self.close_connection = True
+            self._error(403, "%s requires a loopback client" % tool_name, "invalid_request_error")
+            return None
+        auth = self.headers.get("Authorization") or ""
+        scheme, _, key = auth.partition(" ")
+        if scheme.lower() == "bearer":
+            self.key_entry = identify_key(key.strip())
+        if not self.key_entry:
+            self.close_connection = True
+            self._error(401, "invalid api key", "invalid_request_error")
+            return None
+        try:
+            return self._read_payload(max_bytes=8192)
+        except BodyTooLarge:
+            self.close_connection = True
+            self._error(413, "%s body exceeds 8 KiB" % tool_name, "invalid_request_error")
+        except BadJSON:
+            self._error(400, "invalid JSON body", "invalid_request_error")
+        return None
+
+    def _handle_web_fetch(self):
+        payload = self._local_web_payload("web_fetch")
+        if payload is None:
+            return
+        from trae_web_fetch import WebFetchError, fetch_page
+        try:
+            # render 只认 JSON true：上游 401/403/429 时改走浏览器渲染（可选依赖）。
+            result = fetch_page(payload.get("url"), payload.get("timeout", 20),
+                                payload.get("return_format", "text"),
+                                render=payload.get("render") is True)
+        except WebFetchError as exc:
+            return self._error(exc.status, str(exc), "web_fetch_error")
+        return self._json(200, result)
+
+    def _handle_web_search(self):
+        payload = self._local_web_payload("web_search")
+        if payload is None:
+            return
+        from trae_web_search import WebSearchError, search_web, validate_search
+        try:
+            query, count = validate_search(payload.get("query"), payload.get("count", 5))
+            realm = "intl"  # This endpoint always uses TRAE's international search service.
+            account = None
+            if POOL is not None:
+                allowed = trae_routing.scope_uids(
+                    POOL.accounts, self.key_entry.get("account_ids"),
+                    self.key_entry.get("account_groups"),
+                )
+                account = POOL.pick(realm=realm, allowed_uids=allowed)
+            if account is None:
+                raise WebSearchError(503, "no usable TRAE account for web search in %s" % realm)
+            self.realm_used = realm
+            account.add_inflight()
+            try:
+                result = search_web(account, query, count)
+            finally:
+                account.release_inflight()
+        except WebSearchError as exc:
+            return self._error(exc.status, str(exc), "web_search_error")
+        return self._json(200, result)
 
     def _handle_responses(self, payload):
         """Serve /v1/responses by translating to chat completions upstream."""
@@ -12451,6 +12517,7 @@ class Handler(BaseHTTPRequestHandler):
                          elapsed_ms=wall, fp=fp, account=account.uid,
                          effort=usage_ctx.get("effort"),
                          effort_requested=usage_ctx.get("effort_requested"),
+                         solo_timing=usage_ctx.get("solo_timing"),
                          key_id=self._key_id_for_usage(),
                          realm_reason=usage_ctx.get("realm_reason", ""))
             return self._json(200, result)
@@ -12462,6 +12529,10 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         query = parse_qs(parsed.query)
         self.degraded_from = ""
+        if path == "/v1/web_fetch":
+            return self._handle_web_fetch()
+        if path == "/v1/web_search":
+            return self._handle_web_search()
         if self._is_panel_route(path) and not self._panel_ok():
             self.close_connection = True
             return self._error(401, "panel password required", "invalid_request_error")
