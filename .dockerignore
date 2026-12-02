@@ -14,10 +14,19 @@ tests/
 .github/
 tools/
 .tmp/
+.tmp*/
 _tmp*/
+.tmp_*
 .tmp_issue*
 .venv/
 venv/
+.pytest_cache/
+.serena/
+
+# 根目录回归用例只在 CI 跑（tests/ 已排除；这里补上散在根目录的 test_*.py / .js）。
+# 自检脚本 _test_trae.py 以 "_t" 开头、不匹配该模式，仍随镜像一起打包。
+test_*.py
+test_*.js
 
 # Python 缓存
 __pycache__/
@@ -36,9 +45,10 @@ update-staging/
 _acc/
 _use/
 
-# 本地杂项
+# 本地杂项（*.log 覆盖网关本机 stderr/stdout 日志）
 *.bat
 *.zip
 *.bak*
+*.log
 temp_*
 .DS_Store

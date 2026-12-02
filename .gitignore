@@ -15,9 +15,11 @@ update-staging/
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
 
 # ---- 本地工具 / 临时文件 ----
 .mimosa/
+.serena/
 
 # ---- 自动提取的原生组件（体积大、平台相关，由 _install_umid.py 生成）----
 umid/
