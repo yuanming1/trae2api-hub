@@ -324,11 +324,12 @@ check("8.5 空池不抛", P.pool_account(None, "x") is None
 # 两个分支都是**硬断言**（不再 SKIP）。
 # ---------------------------------------------------------------------------
 import http.server as _http_server      # noqa: E402
+import io as _io                        # noqa: E402
 import inspect as _inspect              # noqa: E402
 import threading as _threading          # noqa: E402
 import urllib.request as _urlreq        # noqa: E402
 
-_solo_src = _inspect.getsource(P.Handler._handle_agent_solo)
+_solo_src = _inspect.getsource(P.Handler._stream_agent_solo)
 check("9 SOLO 已接线 record_usage", "record_usage(" in _solo_src, "未接线")
 
 _orig_banned = P.is_model_banned
@@ -355,14 +356,13 @@ def _post(url, body, timeout=20):
         return exc.code, exc.read().decode("utf-8", "replace")
 
 
-_orig_solo = getattr(P, "trae_solo_chat", None)
+_orig_solo = P._open_agent_solo_chat
 
 # ---- 9) 成功：usage=None ----
 reset()
-P.trae_solo_chat = lambda account, payload: {
-    "content": "solo-ok", "reasoning": "", "tool_calls": [],
-    "finish_reason": "stop", "usage": None,      # 关键：上游没给 usage
-}
+P._open_agent_solo_chat = lambda account, payload, timeout: (
+    _io.BytesIO(b'data:{"response":"solo-ok","finish_reason":"stop"}\n'
+                b'data:[DONE]\n'), payload["model"])
 base, httpd, th = _serve()
 try:
     status, text = _post(base + "/v1/agent/chat", {
@@ -391,9 +391,9 @@ check("9 SOLO token 记 0（未知）",
 
 # ---- 10) 失败：上游抛错 ----
 reset()
-def _boom(account, payload):
+def _boom(account, payload, timeout):
     raise RuntimeError("solo upstream down")
-P.trae_solo_chat = _boom
+P._open_agent_solo_chat = _boom
 base, httpd, th = _serve()
 try:
     status2, text2 = _post(base + "/v1/agent/chat", {
@@ -432,8 +432,7 @@ except TypeError as exc:
 check("10 record_error 未知关键字仍报错（不静默吞）", isinstance(_t, TypeError), _t)
 
 P.is_model_banned = _orig_banned
-if _orig_solo is not None:
-    P.trae_solo_chat = _orig_solo
+P._open_agent_solo_chat = _orig_solo
 
 print("")
 print("CHECKS=%d FAILS=%d" % (CHECKS[0], len(FAILS)))

@@ -12,10 +12,11 @@
       超限 400 且**不发送上游**、不截断；输出 reserve 计入；无 override 不误拦；
       预算来自本地 override（1K），不是目录里的 model max
 
-隔离：账号/用量全部 tempfile；trae_solo_chat 被 mock；不读真实凭证、不联网。
+隔离：账号/用量全部 tempfile；SOLO 上游响应被 mock；不读真实凭证、不联网。
 用法：python test_issue_solo.py；退出码 0=全通过。
 """
 import http.client
+import io
 import json
 import os
 import shutil
@@ -162,17 +163,17 @@ def main():
     solo_calls = []
     mode = {"fail": False}
 
-    def fake_solo(account, payload):
+    def fake_solo(account, payload, timeout):
         solo_calls.append({"uid": getattr(account, "uid", ""),
                            "model": payload.get("model"),
                            "stream": bool(payload.get("stream"))})
         if mode["fail"]:
             raise RuntimeError("solo fixture upstream failure")
-        return {"content": "solo-ok", "reasoning": "", "tool_calls": [],
-                "finish_reason": "stop", "usage": None}
+        return io.BytesIO(b'data:{"response":"solo-ok","finish_reason":"stop"}\n'
+                          b'data:[DONE]\n'), payload["model"]
 
-    saved_solo = P.trae_solo_chat
-    P.trae_solo_chat = fake_solo
+    saved_solo = P._open_agent_solo_chat
+    P._open_agent_solo_chat = fake_solo
 
     # ---- spy：record_usage / record_error 的调用参数 ----
     usage_calls = []
@@ -219,8 +220,8 @@ def main():
               (req0, P._usage["requests"]))
         check("record_usage 调用一次", len(usage_calls) == 1, usage_calls)
         call = usage_calls[-1] if usage_calls else {}
-        check("record_usage 的 usage 为 None（上游未给）",
-              call.get("usage") is None, call.get("usage"))
+        check("record_usage 的 usage 为空（上游未给）",
+              not call.get("usage"), call.get("usage"))
         rid = str(call.get("request_id") or "")
         check("record_usage 带 request uuid（32 hex）",
               bool(rid) and len(rid) == 32
@@ -395,7 +396,7 @@ def main():
             httpd.server_close()
         except Exception:                          # noqa: BLE001
             pass
-        P.trae_solo_chat = saved_solo
+        P._open_agent_solo_chat = saved_solo
         P.record_usage = saved_record_usage
         P.record_error = saved_record_error
         P.POOL = saved["POOL"]

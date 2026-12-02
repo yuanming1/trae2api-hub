@@ -1179,6 +1179,30 @@ def test_solo_channel():
                 'data:{"finish_reason":"length"}',
             ], "集成：finish_reason=length 报错")
             _expect_error(['data:{"finish_reason":"stop"}'], "集成：空内容报错")
+
+            # 未声明的工具名：按 OpenAI 语义照常透传，不再整条 502
+            iter_sse = getattr(proxy, "iter_inner_sse", None)
+            if callable(iter_sse):
+                def _sse(lines, allowed):
+                    resp = _FakeResp(lines)
+                    resp.trae_solo = True
+                    return b"".join(iter_sse(resp, allowed_names=allowed))   # noqa: E731
+
+                blob = _sse([
+                    'data:{"response":"","tool_calls":[{"index":0,"id":"c1","function_call":'
+                    '{"name":"web_search","arguments":"{\\"q\\":\\"x\\"}"}}]}',
+                    'data:{"finish_reason":"stop"}',
+                ], {"get_weather"}).decode("utf-8", "replace")
+                frames = [json.loads(line[5:]) for line in blob.splitlines()
+                          if line.startswith("data:")]
+                choices = [c for f in frames for c in f.get("choices") or []]
+                names = [tc["function"]["name"] for c in choices
+                         for tc in (c.get("delta") or {}).get("tool_calls") or []]
+                finishes = [c.get("finish_reason") for c in choices]
+                check("集成：未声明工具名照常透传不 502", names == ["web_search"], blob[:300])
+                check("集成：未声明工具名 finish_reason=tool_calls", "tool_calls" in finishes)
+            else:
+                skip("集成：未声明工具名照常透传不 502", "iter_inner_sse 不存在")
         finally:
             proxy.urllib.request.urlopen = real_urlopen
             if real_pool is not None:
@@ -1193,18 +1217,19 @@ def test_solo_channel():
                     return account
 
             real_pool = getattr(proxy, "POOL", None)
-            real_chat = solo_chat
+            real_open = proxy._open_agent_solo_chat
+            import io
             try:
                 proxy.POOL = _FakePool()
-                proxy.trae_solo_chat = lambda acc, payload: {
-                    "content": "", "reasoning": "",
-                    "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-                                    "function": {"name": "get_weather",
-                                                 "arguments": '{"city":"北京"}'}}],
-                    "finish_reason": "tool_calls",
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
-                    "model": "kimi-k3",
+                event = {
+                    "tool_calls": [{"index": 0, "id": "call_1",
+                                    "function_call": {"name": "get_weather",
+                                                      "arguments": '{"city":"北京"}'}}],
+                    "finish_reason": "tool_calls", "prompt_tokens": 1,
+                    "completion_tokens": 2, "total_tokens": 3,
                 }
+                wire = ("data:" + json.dumps(event) + "\ndata:[DONE]\n").encode()
+                proxy._open_agent_solo_chat = lambda acc, payload, timeout: (io.BytesIO(wire), "kimi-k3")
                 inst = object.__new__(handler_cls)
                 captured = []
                 inst._sse_begin = lambda: None
@@ -1236,7 +1261,7 @@ def test_solo_channel():
                       bool(delta.get("tool_calls")) and delta["tool_calls"][0]["id"] == "call_1", delta)
                 check("出口：流式带 [DONE]", "[DONE]" in blob)
             finally:
-                proxy.trae_solo_chat = real_chat
+                proxy._open_agent_solo_chat = real_open
                 if real_pool is not None:
                     proxy.POOL = real_pool
         else:
