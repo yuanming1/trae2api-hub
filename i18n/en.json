@@ -4,7 +4,7 @@
     "name": "English",
     "dir": "ltr",
     "order": 10,
-    "version": 18
+    "version": 19
   },
   "messages": {
     "剩余 / 总额度": "Remaining / total credits",
@@ -722,6 +722,9 @@
     "启用组": "Enable group",
     "停用组": "Disable group",
     "刷新凭证": "Refresh credentials",
+    "刷新组凭证": "Refresh group credentials",
+    "留空为未分组": "Leave blank for Ungrouped",
+    "账号缺少凭证": "Account credentials are missing",
     "测试组": "Test group",
     "组签到": "Check in group",
     "编辑组": "Edit group",

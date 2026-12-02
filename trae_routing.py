@@ -12,6 +12,9 @@ import time
 import uuid
 from pathlib import Path
 
+import trae_catalog
+from trae_accounts import mask_uid, uid_digest
+
 _LOCK = threading.RLock()
 _CACHE = {}
 STRATEGIES = ("round-robin", "weighted-round-robin", "fill-first")
@@ -210,11 +213,78 @@ def save_rules(directory, rules):
     return save_config(directory, rules=rules)["rules"]
 
 
-def scope_uids(accounts, ids=None, groups=None):
+def _account_refs(accounts):
+    """Resolve panel hashes and unambiguous legacy display IDs to pool UIDs."""
+    aliases = {}
+    for account in accounts:
+        uid = account.uid
+        for ref in (uid_digest(uid), mask_uid(uid)):
+            if ref in aliases and aliases[ref] != uid:
+                aliases[ref] = None
+            else:
+                aliases[ref] = uid
+    refs = {ref: uid for ref, uid in aliases.items() if uid is not None}
+    refs.update((account.uid, account.uid) for account in accounts)
+    return refs
+
+
+def _remap_tiers(tiers, refs):
+    seen = set()
+    result = []
+    for tier in tiers:
+        weights = {}
+        for ref in tier["accounts"]:
+            uid = refs.get(ref, ref)
+            if uid not in seen:
+                seen.add(uid)
+                weights[uid] = tier["weights"].get(ref, 1)
+        result.append(dict(tier, accounts=list(weights), weights=weights))
+    return result
+
+
+def panel_config(config, accounts):
+    """Expose stable account references when loading the routing workbench."""
+    refs = {ref: uid_digest(uid) for ref, uid in _account_refs(accounts).items()}
+    return dict(config, tiers=_remap_tiers(config["tiers"], refs), rules=[
+        dict(rule, accounts=list(dict.fromkeys(refs.get(ref, ref) for ref in rule["accounts"])))
+        for rule in config["rules"]
+    ])
+
+
+def scope_uids(accounts, ids=None, groups=None, refs=None):
     ids, groups = set(ids or []), set(groups or [])
     if not ids and not groups:
         return None
+    if ids:
+        refs = _account_refs(accounts) if refs is None else refs
+        ids = {refs[ref] for ref in ids if ref in refs}
     return {a.uid for a in accounts if a.uid in ids or getattr(a, "group", "") in groups}
+
+
+def _matches_model(rule, model):
+    pattern = rule["model"]
+    if fnmatch.fnmatchcase(str(model).lower(), pattern.lower()):
+        return True
+    realm = rule["realm"]
+    if not realm or any(char in pattern for char in "*?["):
+        return False
+    target = trae_catalog.resolve_upstream_key(pattern, realm=realm)
+    return target == trae_catalog.resolve_upstream_key(model, realm=realm)
+
+
+def _match_rule(rules, model, key):
+    key_id = str((key or {}).get("id") or "")
+    for rule in rules:
+        if not rule["enabled"] or (rule["key_ids"] and key_id not in rule["key_ids"]):
+            continue
+        if _matches_model(rule, model):
+            return rule
+    return None
+
+
+def realm_conflict(model, required_realm):
+    label = "国际版" if required_realm == "intl" else "国内版"
+    return "路由规则要求模型 %s 使用%s账号，请改用对应区域的 API Key 或请求出口。" % (model, label)
 
 
 def resolve(directory, accounts, model, key=None, explicit_realm=None, config=None):
@@ -224,28 +294,29 @@ def resolve(directory, accounts, model, key=None, explicit_realm=None, config=No
     if key_realm and explicit_realm and key_realm != explicit_realm:
         raise ValueError("API Key realm conflicts with requested realm")
     forced = key_realm or explicit_realm or ""
-    allowed = scope_uids(accounts, key.get("account_ids"), key.get("account_groups"))
-    matched = None
-    for rule in config["rules"]:
-        if not rule["enabled"] or not fnmatch.fnmatchcase(str(model).lower(), rule["model"].lower()):
-            continue
-        if rule["key_ids"] and str(key.get("id") or "") not in rule["key_ids"]:
-            continue
-        if forced and rule["realm"] and forced != rule["realm"]:
-            continue
-        matched = rule
-        scope = scope_uids(accounts, rule["accounts"], rule["groups"])
+    matched = _match_rule(config["rules"], model, key)
+    tiers = config.get("tiers", [])
+    refs = _account_refs(accounts) if tiers or key.get("account_ids") or (
+        matched and matched["accounts"]) else {}
+    allowed = scope_uids(accounts, key.get("account_ids"), key.get("account_groups"), refs)
+    selected_realm = matched["realm"] if matched else ""
+    if matched:
+        scope = scope_uids(accounts, matched["accounts"], matched["groups"], refs)
         if scope is not None:
             allowed = scope if allowed is None else allowed & scope
-        break
-    realm = forced or (matched or {}).get("realm") or ""
-    if realm:
-        within = {a.uid for a in accounts if a.realm == realm}
-        allowed = within if allowed is None else allowed & within
-    tiers = config.get("tiers", [])
+            if not selected_realm:
+                selected_realms = {a.realm for a in accounts if a.uid in allowed}
+                if len(selected_realms) == 1:
+                    selected_realm = selected_realms.pop()
+    if selected_realm and forced and selected_realm != forced:
+        raise ValueError(realm_conflict(model, selected_realm))
+    realm = forced or selected_realm
+    tiers = _remap_tiers(tiers, refs)
     if tiers or config.get("board_enabled"):
         tier_scope = {uid for tier in tiers for uid in tier["accounts"]}
         allowed = tier_scope if allowed is None else allowed & tier_scope
+    if realm and allowed is not None:
+        allowed &= {a.uid for a in accounts if a.realm == realm}
     policy = dict(config.get("policy") or DEFAULT_POLICY)
     strategy = policy["strategy"] if tiers or config.get("configured") else (matched or {}).get("strategy") or "round-robin"
     return {"matched": matched, "realm": realm, "strategy": strategy,
@@ -256,6 +327,17 @@ def resolve(directory, accounts, model, key=None, explicit_realm=None, config=No
 
 def _ready(account, model):
     return bool(account and account.enabled and account.access_token and account.ready(model=model))
+
+
+def automatic_rule_realms(decision, model):
+    if decision["realm"] or not decision["matched"]:
+        return ()
+    realms = []
+    for realm in trae_catalog.REALMS:
+        entry = trae_catalog.model_entry(model, realm=realm)
+        if entry["known"] and entry["enabled"] is not False:
+            realms.append(realm)
+    return tuple(realms)
 
 
 def candidates(pool, decision, realm, model, exclude=None):
@@ -320,9 +402,11 @@ def pick(pool, decision, realm, model, session_key=None, exclude=None):
     return chosen
 
 
-def preview(directory, accounts, model, key=None, realm=None, config=None, fallback_realm=None):
+def preview(directory, accounts, model, key=None, realm=None, config=None,
+            fallback_realm=None, panel_refs=False):
     decision = resolve(directory, accounts, model, key, realm, config=config)
-    if not decision["realm"] and fallback_realm:
+    automatic_realms = automatic_rule_realms(decision, model)
+    if not decision["realm"] and fallback_realm and not automatic_realms:
         decision["realm"] = fallback_realm
         within = {a.uid for a in accounts if a.realm == fallback_realm}
         decision["allowed_uids"] = within if decision["allowed_uids"] is None else decision["allowed_uids"] & within
@@ -337,23 +421,29 @@ def preview(directory, accounts, model, key=None, realm=None, config=None, fallb
             if a is None:
                 continue
             allowed = (scope is None or uid in scope) and (not decision["realm"] or a.realm == decision["realm"])
+            if automatic_realms:
+                allowed = allowed and a.realm in automatic_realms
             weight = tier.get("weights", {}).get(uid, 1)
             ready = allowed and _ready(a, model) and (decision["strategy"] != "weighted-round-robin" or weight > 0)
-            members.append({"uid": uid, "nickname": a.nickname, "group": getattr(a, "group", ""),
+            members.append({"uid": uid_digest(uid) if panel_refs else uid,
+                            "nickname": a.nickname, "group": getattr(a, "group", ""),
                             "realm": a.realm, "ready": bool(ready), "allowed": bool(allowed), "weight": weight})
         serving = any(m["ready"] for m in members)
         state = "active" if serving and active is None else "standby" if serving else "skipped"
         if state == "active":
             active = tier["id"]
-        ready_members = [m for m in members if m["ready"]]
+        ready_members = [] if automatic_realms else [m for m in members if m["ready"]]
         total_weight = sum(m["weight"] if decision["strategy"] == "weighted-round-robin" else 1 for m in ready_members)
         for i, m in enumerate(ready_members):
             m["share"] = (100.0 if i == 0 else 0.0) if decision["strategy"] == "fill-first" else (
                 (m["weight"] if decision["strategy"] == "weighted-round-robin" else 1)*100/total_weight if total_weight else 0)
         tier_rows.append({"id": tier["id"], "name": tier["name"], "state": state, "members": members})
         all_rows.extend(m for m in members if m["allowed"])
+    note = "预览不包含会话粘性、进行中请求及动态模型限流；实际选号继续执行这些约束。"
+    if automatic_realms:
+        note = "自动模式会在有可用账号的区域间等概率选区，预览显示候选账号。 " + note
     return {"ok": True, "matched": decision["matched"], "realm": decision["realm"],
             "strategy": decision["strategy"], "policy": decision["policy"], "tiers": tier_rows,
             "active_tier": active, "eligible_accounts": all_rows,
             "blocked_reason": "没有符合账号范围且可用的账号" if active is None else "",
-            "note": "预览不包含会话粘性、进行中请求及动态模型限流；实际选号继续执行这些约束。"}
+            "note": note}

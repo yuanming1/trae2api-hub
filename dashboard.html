@@ -3427,11 +3427,15 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
 .rt-advanced summary{font-size:12px;font-weight:600;cursor:pointer}
 .rt-advanced summary>span{display:block;font-weight:400;color:var(--text-tertiary);margin:8px 0}
 .rt-advanced-row{display:grid;grid-template-columns:1fr 1fr 85px;gap:8px;margin-top:12px;align-items:center}
-.rt-advanced-row>span{grid-column:1/3;font-size:11px;color:var(--text-tertiary);overflow-wrap:anywhere}
-.rt-advanced-row input{min-width:0;width:100%}
+.rt-advanced-row>label{display:grid;gap:5px;min-width:0;font-size:12px}
+.rt-advanced-row input:not([type=checkbox]),.rt-advanced-row select{min-width:0;width:100%}
+.rt-advanced-row .rt-rule-toggle{display:flex;align-items:center;gap:6px}
+.rt-rule-scope{grid-column:1/-1}
 .rt-advanced-row button{font-size:11px}
-#rtMemberPicker{width:min(650px,calc(100vw - 32px));max-height:80dvh;overflow:auto;padding:24px;border:1px solid var(--border-color);border-radius:18px;background:var(--bg-secondary);color:var(--text-primary);box-shadow:0 24px 80px #00000026}
-#rtMemberPicker::backdrop{background:#00000038;backdrop-filter:blur(3px)}
+#rtMemberPicker,#accountGroupDialog{width:min(650px,calc(100vw - 32px));max-height:80dvh;overflow:auto;padding:24px;border:1px solid var(--border-color);border-radius:18px;background:var(--bg-secondary);color:var(--text-primary);box-shadow:0 24px 80px #00000026}
+#rtMemberPicker::backdrop,#accountGroupDialog::backdrop{background:#00000038;backdrop-filter:blur(3px)}
+#accountGroupDialog{width:min(420px,calc(100vw - 32px))}
+#accountGroupDialog fieldset{border:0;padding:0;margin:0;min-width:0}
 .rt-picker-head{display:flex;justify-content:space-between;gap:16px}
 .rt-picker-head h3{margin:0 0 8px;font-size:19px}
 .rt-picker-head p{font-size:12px;color:var(--text-tertiary);line-height:1.7;margin:0 0 18px}
@@ -3751,8 +3755,8 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
 </div>
 
 <div id="pageRouting" class="main-page rt-workbench">
-<div class="admin-page-heading"><div><div class="admin-eyebrow">ROUTING / WORKBENCH</div><h2>路由编排</h2><p>把账号排成优先层，同层按策略分配；账号不可用时转到下一层。</p></div><div class="rt-header-actions"><span id="adminRoutingState" role="status">尚未加载</span><button class="sec" onclick="adminLoadRouting()">重新加载</button></div></div>
-<section id="sectionRouting" class="rt-board-section"><h2 class="cp-sr-only">账号优先层</h2><div class="rt-board-controls"><label class="rt-model-control"><span>模型预览</span><input id="adminPreviewModel" list="rtModelOptions" placeholder="所有模型（输入模型名预览路由）" oninput="rtQueuePreview()" autocomplete="off"><datalist id="rtModelOptions"></datalist></label><select id="adminPreviewKey" aria-label="预览API Key" onchange="rtQueuePreview()"><option value="">不指定 Key（管理员预览）</option></select><button class="sec" onclick="rtAddTier()">＋ 新增一层</button></div><div id="adminRoutingRules" class="rt-ladder"><div class="cp-skeleton">正在读取账号与路由…</div></div><details class="rt-advanced" ontoggle="if(this.open)rtAdvancedRules()"><summary>高级模型 / Key 匹配规则 <span>保留已有精细规则，与账号层取交集</span></summary><div id="rtAdvancedRules"></div><button class="sec" onclick="rtAddAdvancedRule()">＋ 新增匹配规则</button></details></section>
+<div class="admin-page-heading"><div><div class="admin-eyebrow">ROUTING / WORKBENCH</div><h2>路由编排</h2><p>把账号排成优先层，同层按策略分配；账号不可用时转到下一层。</p></div><div class="rt-header-actions"><span id="adminRoutingState" role="status">尚未加载</span><button class="sec" onclick="adminLoadRouting()">重新加载</button><button id="rtAddRuleButton" onclick="rtAddAdvancedRule()" disabled>＋ 新增规则</button></div></div>
+<section id="sectionRouting" class="rt-board-section"><h2 class="cp-sr-only">账号优先层</h2><div class="rt-board-controls"><label class="rt-model-control"><span>模型预览</span><input id="adminPreviewModel" list="rtModelOptions" placeholder="所有模型（输入模型名预览路由）" oninput="rtQueuePreview()" autocomplete="off"><datalist id="rtModelOptions"></datalist></label><select id="adminPreviewKey" aria-label="预览API Key" onchange="rtQueuePreview()"><option value="">不指定 Key（管理员预览）</option></select><button class="sec" onclick="rtAddTier()">＋ 新增一层</button></div><div id="adminRoutingRules" class="rt-ladder"><div class="cp-skeleton">正在读取账号与路由…</div></div><details id="rtAdvancedPanel" class="rt-advanced"><summary>高级模型 / Key 匹配规则 <span>按模型、区域和账号范围匹配</span></summary><div id="rtAdvancedRules"></div></details></section>
 <aside class="rt-policy-column"><section id="sectionRoutingPreview"><div id="rtPolicy"></div><details class="rt-preview-details" open><summary>当前草稿预览</summary><div id="adminPreviewResult" class="rt-preview-result">输入模型后查看路径；不会发送推理请求。</div></details></section></aside>
 <div id="cpRouteSaveDock" hidden><span>有未保存的编排改动</span><div><button class="sec" onclick="cpDiscardRouting()">放弃更改</button><button id="adminSaveRouting" onclick="adminSaveRouting(this)">保存方案</button></div></div>
 <dialog id="rtMemberPicker"><div class="rt-picker-head"><div><h3>添加账号到此层</h3><p>账号只能位于一层。已编排账号可直接拖动或使用卡片菜单移动。</p></div><button class="sec" onclick="document.getElementById('rtMemberPicker').close()" aria-label="关闭账号选择器">×</button></div><input id="rtPickerSearch" type="search" placeholder="搜索账号、分组、UID" oninput="rtRenderPicker()"><div id="rtPickerGroups" class="rt-picker-groups"></div><div id="rtPickerList"></div><div class="rt-picker-footer"><button class="sec" onclick="document.getElementById('rtMemberPicker').close()">取消</button><button onclick="rtCommitPicker()">添加所选账号</button></div></dialog>
@@ -3828,29 +3832,48 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
       </div>
     </div>
   </div>
-    <div class="admin-group-actions"><span>对所选组执行</span><button class="sec mini" onclick="adminGroupAction('enable',this)">启用组</button><button class="sec mini" onclick="adminGroupAction('disable',this)">停用组</button><button class="sec mini" onclick="adminGroupAction('refresh',this)">刷新凭证</button><button class="sec mini" onclick="adminGroupAction('test',this)">测试组</button><button class="sec mini" onclick="adminGroupAction('checkin',this)">组签到</button><span id="adminGroupStatus" role="status"></span></div>
+    <div class="admin-group-actions"><span>对所选组执行</span><button class="sec mini" onclick="adminGroupAction('enable',this)">启用组</button><button class="sec mini" onclick="adminGroupAction('disable',this)">停用组</button><button class="sec mini" onclick="adminGroupAction('refresh',this)">刷新组凭证</button><button class="sec mini" onclick="adminGroupAction('test',this)">测试组</button><button class="sec mini" onclick="adminGroupAction('checkin',this)">组签到</button><span id="adminGroupStatus" role="status"></span></div>
     <div id="accounts"></div>
+    <dialog id="accountGroupDialog" aria-labelledby="accountGroupTitle"
+            oncancel="if(this.querySelector('fieldset').disabled) event.preventDefault()">
+      <div class="rt-picker-head">
+        <div><h3 id="accountGroupTitle">编辑组</h3><p id="accountGroupTarget"></p></div>
+      </div>
+      <form onsubmit="adminSaveGroup(event)">
+        <fieldset>
+          <label class="admin-field">账号分组
+            <input id="accountGroupName" list="adminGroupNames" maxlength="64" placeholder="留空为未分组" autofocus>
+          </label>
+          <div id="accountGroupError" role="alert" style="color:var(--bad)"></div>
+          <div class="rt-picker-footer">
+            <button type="button" class="sec" onclick="this.closest('dialog').close()">取消</button>
+            <button type="submit">保存</button>
+          </div>
+        </fieldset>
+      </form>
+    </dialog>
+    <datalist id="adminGroupNames"></datalist>
   </section>
 
 <section id="sectionGrowthTasks" style="display:none">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
       <div>
         <h2 style="margin:0">签到与福利中心</h2>
-        <div style="font-size:12px;color:var(--dim)">全自动每日签到领取积分 (+100/天)，Pro 福利包一次性 +1800；限时活动（每日领取 100 Credits 等）在官方客户端内领取，此处呈现真实状态</div>
+        <div style="font-size:12px;color:var(--dim)">全自动每日签到领取积分（仅国内版，+100/天）；积分余额、连续签到与福利积分包按上游真实数据呈现，限时活动需在官方客户端内参与</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <select id="growthAcctSelect" onchange="switchGrowthAccount(this.value)" style="background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;color:var(--fg);font-family:inherit">
           <option value="all">全部账号 (批量)</option>
         </select>
         <button class="primary" id="btnRunTasks" onclick="runGrowthTasks(this)">领取全部福利</button>
-        <button id="btnCatTravel" onclick="triggerCatTravel(this)">仅领 Pro 福利包</button>
+        <button id="btnCatTravel" onclick="triggerCatTravel(this)" title="Trae 没有可单独领取的 Pro 福利包；这个按钮只重新拉取权益与积分余额">仅刷新权益余额</button>
       </div>
     </div>
 
     <div class="cards" style="margin-bottom:14px;grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
       <div class="card"><div class="val" id="stkDays">-</div><div class="lbl" id="stkLabel">连续签到天数</div></div>
       <div class="card accent"><div class="val" id="nrgBalance">-</div><div class="lbl" id="nrgLabel">积分额度余额</div></div>
-      <div class="card accent2"><div class="val" id="catState">-</div><div class="lbl" id="catDesc">Pro 福利包状态</div></div>
+      <div class="card accent2"><div class="val" id="catState">-</div><div class="lbl" id="catDesc">今日签到</div></div>
       <div class="card" id="cardVmState" title="官方客户端按设备风控身份下发活动；本机虚拟化环境会被计入风险画像">
         <div class="val" id="vmState" style="font-size:16px">-</div>
         <div class="lbl" id="vmDesc">本机虚拟化检测</div>
@@ -4489,7 +4512,7 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
         选择账号 JSON 文件，或直接粘贴内容。支持本网关导出文件、账号数组、单个账号对象；
         含 <code>refreshToken</code> 的凭证会一并保留，供网关续期。
       </p>
-      <label class="admin-field">导入到分组 <input id="importGroup" list="adminGroupNames" placeholder="留空为未分组"><datalist id="adminGroupNames"></datalist></label>
+      <label class="admin-field">导入到分组 <input id="importGroup" list="adminGroupNames" placeholder="留空为未分组"></label>
       <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
         <textarea id="importPaste" class="mono" rows="4" placeholder='粘贴账号 JSON，例如 {"refreshToken":"…","realm":"cn"}'
           style="width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 12px;color:var(--fg);font:12px/1.6 ui-monospace,monospace;resize:vertical"></textarea>
@@ -4759,12 +4782,35 @@ function adminSyncGroups(){
   const dl=document.getElementById('adminGroupNames');
   if(dl) dl.innerHTML=adminGroups().filter(Boolean).map(g=>'<option value="'+esc(g)+'"></option>').join('');
 }
-async function adminEditGroup(uid, btn){
-  const a=(window.ACCOUNTS||[]).find(a=>String(a.uid)===String(uid)); if(!a)return;
-  const group=prompt('账号分组（留空移至未分组）：',a.group||'');if(group===null)return;
-  btn.disabled=true;
-  try{await postJSON('/admin/accounts/group',{uids:[uid],group:group.trim()});await loadAccounts();toast('账号分组已更新','ok');}
-  catch(e){toast('分组保存失败：'+e.message,'bad');}finally{btn.disabled=false;}
+function adminEditGroup(uid){
+  const account = (window.ACCOUNTS || []).find(a => String(a.uidHash || a.uid) === uid);
+  if(!account){ toast('账号不存在', 'warn'); return; }
+  const dialog = document.getElementById('accountGroupDialog');
+  dialog.dataset.uid = uid;
+  document.getElementById('accountGroupTarget').textContent = account.nickname || account.uid;
+  document.getElementById('accountGroupName').value = account.group || '';
+  document.getElementById('accountGroupError').textContent = '';
+  dialog.showModal();
+}
+async function adminSaveGroup(event){
+  event.preventDefault();
+  const dialog = document.getElementById('accountGroupDialog');
+  const fields = event.currentTarget.querySelector('fieldset');
+  if(!dialog.open || fields.disabled) return;
+  const group = document.getElementById('accountGroupName').value.trim();
+  const error = document.getElementById('accountGroupError');
+  error.textContent = '';
+  fields.disabled = true;
+  try{
+    await postJSON('/admin/accounts/group', {uids: [dialog.dataset.uid], group});
+    await loadAccounts();
+    dialog.close();
+    toast('账号分组已更新', 'ok');
+  }catch(e){
+    error.textContent = '分组保存失败：' + e.message;
+  }finally{
+    fields.disabled = false;
+  }
 }
 async function adminGroupAction(action,btn){
   const sel=document.getElementById('acctGroupFilter'), status=document.getElementById('adminGroupStatus');
@@ -4831,9 +4877,9 @@ function adminRuleScope(i,field,el){const row=ADMIN_ROUTING_RULES[i];if(!row)ret
 function adminRuleSelectors(r,i){
   const groups=[...new Set([...adminGroups(),...(r.groups||[])])];
   const known=window.ACCOUNTS||[];
-  const accounts=[...known,...(r.accounts||[]).filter(id=>!known.some(a=>a.uid===id)).map(uid=>({uid,nickname:uid}))];
+  const accounts=[...known,...(r.accounts||[]).filter(id=>!known.some(a=>rtAccountRef(a)===id)).map(uid=>({uid,nickname:uid}))];
   const choice=(field,value,label)=>'<label><input type="checkbox" value="'+esc(value)+'" '+((r[field]||[]).includes(value)?'checked':'')+' onchange="adminRuleScope('+i+',\''+field+'\',this)">'+esc(label)+'</label>';
-  return '<div class="admin-field" style="grid-column:1/-1">账号组范围（不选为不限）<div class="admin-checkboxes">'+groups.map(g=>choice('groups',g,g||'未分组')).join('')+'</div></div><div class="admin-field" style="grid-column:1/-1">指定账号（与所选分组取并集）<div class="admin-checkboxes">'+accounts.map(a=>choice('accounts',a.uid,(a.nickname||a.uid)+' · '+(a.group||'未分组'))).join('')+'</div></div>';
+  return '<div class="admin-field" style="grid-column:1/-1">账号分组<div class="admin-checkboxes">'+groups.map(g=>choice('groups',g,g||'未分组')).join('')+'</div></div><div class="admin-field" style="grid-column:1/-1">指定账号<div class="admin-checkboxes">'+accounts.map(a=>choice('accounts',rtAccountRef(a),(a.nickname||a.uid)+' · '+(a.realm==='intl'?'国际':a.realm==='cn'?'国内':'已移除')+' · '+(a.group||'未分组'))).join('')+'</div></div>';
 }
 var CP_ROUTING_BASELINE='',CP_ROUTE_DIRTY=false;
 function cpRouteDirty(){CP_ROUTE_DIRTY=JSON.stringify(ADMIN_ROUTING_RULES)!==CP_ROUTING_BASELINE;const dock=document.getElementById('cpRouteSaveDock');if(dock)dock.hidden=!CP_ROUTE_DIRTY;}
@@ -4854,11 +4900,13 @@ function rtSnapshot(){return JSON.stringify({rules:ADMIN_ROUTING_RULES,tiers:RT_
 function rtDirty(){CP_ROUTE_DIRTY=RT_LOADED&&rtSnapshot()!==RT_BASELINE;const dock=document.getElementById('cpRouteSaveDock');if(dock)dock.hidden=!CP_ROUTE_DIRTY;const state=document.getElementById('adminRoutingState');if(state)state.textContent=CP_ROUTE_DIRTY?'草稿 · 尚未保存':'已保存 · '+RT_TIERS.length+' 层';}
 function cpRouteDirty(){rtDirty();rtQueuePreview();}
 function rtUID(){return 'tier-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7);}
+function rtAccountRef(account){return account.uidHash||account.uid;}
 async function adminLoadRouting(force=false){
  if(CP_ROUTE_DIRTY&&!force&&!confirm('重新加载会放弃未保存的编排，继续？'))return;const state=document.getElementById('adminRoutingState');if(state)state.textContent='正在读取账号与策略…';
+ const addButton=document.getElementById('rtAddRuleButton');addButton.disabled=true;
  RT_LOADED=false;ADMIN_ROUTING_LOADED=false;try{const r=await getJSON('/admin/routing');window.ACCOUNTS=Array.isArray(r.accounts)?r.accounts:[];ADMIN_ROUTING_RULES=r.rules||[];RT_TIERS=(r.tiers||[]).map(t=>({...t,accounts:[...t.accounts],weights:{...t.weights}}));RT_POLICY={strategy:'round-robin',session_affinity:true,request_retry:0,max_retry_accounts:0,...r.policy};RT_REVISION=r.revision||'';RT_MODELS=r.models||[];
- if(!r.board_enabled&&!RT_TIERS.length&&(window.ACCOUNTS||[]).length)RT_TIERS=[{id:'default-tier',name:'首选',accounts:window.ACCOUNTS.map(a=>a.uid),weights:Object.fromEntries(window.ACCOUNTS.map(a=>[a.uid,1]))}];
- const keys=await getJSON('/settings');RT_KEYS=keys.api_keys||[];RT_LOADED=true;ADMIN_ROUTING_LOADED=true;RT_BASELINE=rtSnapshot();CP_ROUTING_BASELINE=JSON.stringify(ADMIN_ROUTING_RULES);rtRenderControls();adminRenderRouting();rtDirty();rtQueuePreview();}catch(e){state.textContent='加载失败：'+e.message;toast(state.textContent,'bad');}}
+ if(!r.board_enabled&&!RT_TIERS.length&&(window.ACCOUNTS||[]).length)RT_TIERS=[{id:'default-tier',name:'首选',accounts:window.ACCOUNTS.map(rtAccountRef),weights:Object.fromEntries(window.ACCOUNTS.map(a=>[rtAccountRef(a),1]))}];
+ const keys=await getJSON('/settings');RT_KEYS=keys.api_keys||[];RT_LOADED=true;ADMIN_ROUTING_LOADED=true;RT_BASELINE=rtSnapshot();CP_ROUTING_BASELINE=JSON.stringify(ADMIN_ROUTING_RULES);rtRenderControls();adminRenderRouting();rtAdvancedRules();addButton.disabled=false;rtDirty();rtQueuePreview();}catch(e){state.textContent='加载失败：'+e.message;toast(state.textContent,'bad');}}
 function rtRenderControls(){
  const input=document.getElementById('adminPreviewModel');const cur=input?.value||'';const models=[...new Set(RT_MODELS.map(m=>m.id))];document.getElementById('rtModelOptions').innerHTML=models.map(m=>'<option value="'+esc(m)+'"></option>').join('');if(input)input.value=cur;
  const key=document.getElementById('adminPreviewKey');const selected=key.value;key.innerHTML='<option value="">不指定 Key（管理员预览）</option>'+RT_KEYS.map(k=>'<option value="'+esc(k.id)+'">'+esc(k.name||k.id)+'</option>').join('');key.value=selected;
@@ -4866,10 +4914,10 @@ function rtRenderControls(){
 function rtPolicyChange(field,value){RT_POLICY[field]=value;rtRenderPolicy();rtDirty();rtQueuePreview();}
 function rtStrategyKey(event){const choices=['round-robin','weighted-round-robin','fill-first'];let at=choices.indexOf(RT_POLICY.strategy);if(['ArrowDown','ArrowRight','ArrowUp','ArrowLeft','Home','End'].includes(event.key)){event.preventDefault();at=event.key==='Home'?0:event.key==='End'?2:(at+(['ArrowDown','ArrowRight'].includes(event.key)?1:2))%3;rtPolicyChange('strategy',choices[at]);document.querySelectorAll('.rt-strategies button')[at]?.focus();}}
 function rtRenderPolicy(){const box=document.getElementById('rtPolicy');if(!box)return;const choices=[['round-robin','轮询',[1,1,1]],['weighted-round-robin','加权轮询',[1,.6,.3]],['fill-first','优先填满',[1,.25,.25]]];box.innerHTML='<h2>网关策略</h2><p class="rt-muted">对每一层都生效。</p><div class="rt-policy-section"><h3>同层分配</h3><div class="rt-strategies" role="radiogroup" aria-label="同层分配" onkeydown="rtStrategyKey(event)">'+choices.map(([v,label,tones])=>'<button role="radio" aria-checked="'+(RT_POLICY.strategy===v)+'" class="'+(RT_POLICY.strategy===v?'selected':'')+'" onclick="rtPolicyChange(\'strategy\',\''+v+'\')"><span class="rt-strategy-dots">'+tones.map(o=>'<i style="opacity:'+o+'"></i>').join('')+'</span>'+label+'</button>').join('')+'</div><p class="rt-muted">'+(RT_POLICY.strategy==='weighted-round-robin'?'按账号卡片的权重分配新请求，权重 0 暂不分配。':RT_POLICY.strategy==='fill-first'?'先使用该层排序靠前的可用账号，不可用时换下一个。':'同层每个账号轮流接收新请求。')+'</p></div><div class="rt-policy-section"><label class="rt-toggle-row"><span><b>启用会话亲和性</b><small>同一会话固定到同一账号；账号不可用时自动转移。</small></span><input id="rtAffinity" type="checkbox" role="switch" '+(RT_POLICY.session_affinity?'checked':'')+' onchange="rtPolicyChange(\'session_affinity\',this.checked)"></label></div><div class="rt-policy-section"><h3>故障转移</h3><label class="rt-number-row"><span><b>重试轮数</b><small>首轮所有候选失败后，再尝试的轮数。0–3，保留原有冷却与超时预算。</small></span><input id="rtRetry" type="number" min="0" max="3" value="'+RT_POLICY.request_retry+'" onchange="rtPolicyChange(\'request_retry\',Math.min(3,Math.max(0,parseInt(this.value)||0)))"></label><label class="rt-number-row"><span><b>每轮最多账号</b><small>每轮最多尝试的账号数，0 表示不限。不会扩大 Key 授权范围。</small></span><input id="rtMaxAccounts" type="number" min="0" max="256" value="'+RT_POLICY.max_retry_accounts+'" onchange="rtPolicyChange(\'max_retry_accounts\',Math.min(256,Math.max(0,parseInt(this.value)||0)))"></label></div>';}
-function rtFind(uid){return (window.ACCOUNTS||[]).find(a=>a.uid===uid);}
+function rtFind(uid){return (window.ACCOUNTS||[]).find(a=>rtAccountRef(a)===uid);}
 function rtAvailable(uid){const a=rtFind(uid);return !!(a&&a.enabled&&!a.inCooldown&&a.expiresIn!=='expired');}
 function rtPreviewMember(uid){return (RT_PREVIEW?.tiers||[]).flatMap(t=>t.members||[]).find(m=>m.uid===uid);}
-function rtMemberCard(uid,tier,from){const a=rtFind(uid),m=rtPreviewMember(uid),name=a?.nickname||uid,weight=tier.weights?.[uid]??1;const share=m?.share;const unavailable=!a||!a.enabled||a.inCooldown||a.expiresIn==='expired';
+function rtMemberCard(uid,tier,from){const a=rtFind(uid),m=rtPreviewMember(uid),name=a?.nickname||a?.uid||uid,weight=tier.weights?.[uid]??1;const share=m?.share;const unavailable=!a||!a.enabled||a.inCooldown||a.expiresIn==='expired';
  return '<article class="rt-member '+(unavailable?'unavailable':'')+' '+(m?.ready?'ready':'')+'" draggable="true" data-uid="'+esc(uid)+'" data-from="'+from+'" ondragstart="rtDragStart(event,this.dataset.uid,Number(this.dataset.from))" ondragend="rtDragEnd()"><button class="rt-handle" draggable="false" aria-label="移动账号 '+esc(name)+'" title="拖动调整层级；也可使用卡片菜单">⠿</button><span class="rt-member-icon '+(a?.realm==='cn'?'cn':'intl')+'">'+(a?.realm==='cn'?'中':'G')+'</span><div class="rt-member-identity"><b title="'+esc(name)+'">'+esc(name)+'</b><small>'+(a?(a.realm==='cn'?'国内':'国际')+' · '+esc(a.group||'未分组'):(a?'':'账号已移除'))+(unavailable?' · '+(!a?'不存在':!a.enabled?'已停用':a.inCooldown?'冷却中':'已过期'):'')+'</small></div><span class="rt-share" title="静态预览，不含会话粘性">'+(share==null?'—':share.toFixed(share%1?1:0)+'%')+'</span><details class="rt-member-menu"><summary aria-label="账号操作">•••</summary><div class="rt-menu"><label>权重<input type="number" min="0" max="1000000" value="'+weight+'" data-uid="'+esc(uid)+'" onchange="rtWeight(this.dataset.uid,Number(this.value))"></label><button class="sec" data-uid="'+esc(uid)+'" onclick="rtStep(this.dataset.uid,-1)">移到上一层</button><button class="sec" data-uid="'+esc(uid)+'" onclick="rtStep(this.dataset.uid,1)">移到下一层</button><button class="sec" data-uid="'+esc(uid)+'" onclick="rtMove(this.dataset.uid,{kind:\'gap\',index:RT_TIERS.length})">单独放到末层</button><button class="danger" data-uid="'+esc(uid)+'" onclick="rtRemoveMember(this.dataset.uid)">移出编排</button></div></details></article>';}
 function rtDropZone(index){return '<div class="rt-drop-zone" data-gap="'+index+'" ondragover="rtDragOver(event)" ondragleave="rtDragLeave(event)" ondrop="rtDrop(event,{kind:\'gap\',index:'+index+'})"><span>放到这里，成为新的一层</span><button class="rt-gap-add" onclick="rtAddTier('+index+')" aria-label="在此新增一层">＋</button></div>';}
 function adminRenderRouting(){const box=document.getElementById('adminRoutingRules');if(!box)return;const preview=new Map((RT_PREVIEW?.tiers||[]).map(t=>[t.id,t]));let out='<div class="rt-entry"><span class="rt-entry-dot"></span><b>请求进入</b><span id="rtPreviewBadge">'+(document.getElementById('adminPreviewModel')?.value?'模型路由预览':'所有模型')+'</span></div>'+rtDropZone(0);
@@ -4888,18 +4936,89 @@ function rtDragLeave(event){if(!event.currentTarget.contains(event.relatedTarget
 function rtDrop(event,target){event.preventDefault();event.stopPropagation();if(RT_DRAG)rtMove(RT_DRAG.uid,target);rtDragEnd();}
 function rtDragEnd(){RT_DRAG=null;document.querySelectorAll('.dragging,.drop-hover,.is-dragging').forEach(el=>el.classList.remove('dragging','drop-hover','is-dragging'));}
 function rtOpenPicker(index){const modal=document.getElementById('rtMemberPicker');modal.dataset.tier=String(index);document.getElementById('rtPickerSearch').value='';rtRenderPicker();modal.showModal();}
-function rtRenderPicker(){const query=(document.getElementById('rtPickerSearch').value||'').toLowerCase(),assigned=new Set(RT_TIERS.flatMap(t=>t.accounts));const candidates=(window.ACCOUNTS||[]).filter(a=>[a.nickname,a.uid,a.group,a.realm].join(' ').toLowerCase().includes(query));document.getElementById('rtPickerGroups').innerHTML=adminGroups().map(g=>'<button class="sec" data-group="'+esc(g)+'" onclick="rtPickGroup(this.dataset.group)">＋ '+esc(g||'未分组')+'</button>').join('');document.getElementById('rtPickerList').innerHTML=candidates.map(a=>'<label class="rt-pick-row"><input type="checkbox" value="'+esc(a.uid)+'" '+(assigned.has(a.uid)?'disabled':'')+'><span><b>'+esc(a.nickname||a.uid)+'</b><small>'+esc(a.group||'未分组')+' · '+(a.realm==='cn'?'国内':'国际')+(assigned.has(a.uid)?' · 已编排':'')+'</small></span></label>').join('')||'<p>没有匹配账号</p>';}
+function rtRenderPicker(){const query=(document.getElementById('rtPickerSearch').value||'').toLowerCase(),assigned=new Set(RT_TIERS.flatMap(t=>t.accounts));const candidates=(window.ACCOUNTS||[]).filter(a=>[a.nickname,a.uid,a.group,a.realm].join(' ').toLowerCase().includes(query));document.getElementById('rtPickerGroups').innerHTML=adminGroups().map(g=>'<button class="sec" data-group="'+esc(g)+'" onclick="rtPickGroup(this.dataset.group)">＋ '+esc(g||'未分组')+'</button>').join('');document.getElementById('rtPickerList').innerHTML=candidates.map(a=>{
+ const ref=rtAccountRef(a),inTier=assigned.has(ref);
+ return '<label class="rt-pick-row"><input type="checkbox" value="'+esc(ref)+'" '+(inTier?'disabled':'')+'><span><b>'+esc(a.nickname||a.uid)+'</b><small>'+esc(a.group||'未分组')+' · '+(a.realm==='cn'?'国内':'国际')+(inTier?' · 已编排':'')+'</small></span></label>';
+ }).join('')||'<p>没有匹配账号</p>';}
 function rtPickGroup(group){document.querySelectorAll('#rtPickerList input').forEach(el=>{if(!el.disabled&&(rtFind(el.value)?.group||'')===group)el.checked=true;});}
 function rtCommitPicker(){const modal=document.getElementById('rtMemberPicker'),index=Number(modal.dataset.tier),tier=RT_TIERS[index];if(!tier)return;document.querySelectorAll('#rtPickerList input:checked').forEach(el=>{if(!el.disabled&&!RT_TIERS.some(t=>t.accounts.includes(el.value))){tier.accounts.push(el.value);tier.weights[el.value]=1;}});modal.close();adminRenderRouting();rtQueuePreview();}
 function rtQueuePreview(){if(!RT_LOADED)return;RT_PREVIEW_SEQ++;clearTimeout(RT_TIMER);RT_TIMER=setTimeout(()=>rtRunPreview(),260);}
-async function rtRunPreview(){const seq=++RT_PREVIEW_SEQ,model=document.getElementById('adminPreviewModel').value.trim(),key=document.getElementById('adminPreviewKey').value;const box=document.getElementById('adminPreviewResult');try{const r=await postJSON('/admin/routing/preview',{model:model||'auto',...(key?{key_id:key}:{}),draft:{rules:ADMIN_ROUTING_RULES,tiers:RT_TIERS,policy:RT_POLICY}});if(seq!==RT_PREVIEW_SEQ)return;RT_PREVIEW=r;adminRenderRouting();box.textContent=(CP_ROUTE_DIRTY?'草稿预览':'已保存方案')+' · '+(model||'Auto')+'\n'+(r.active_tier?'命中：'+(r.tiers.find(t=>t.id===r.active_tier)?.name||'默认层'):'没有可用层')+(r.blocked_reason?'\n'+r.blocked_reason:'')+'\n'+r.note;}catch(e){if(seq!==RT_PREVIEW_SEQ)return;RT_PREVIEW=null;adminRenderRouting();box.textContent='预览失败：'+e.message;}}
+async function rtRunPreview(){
+ const seq=++RT_PREVIEW_SEQ,model=document.getElementById('adminPreviewModel').value.trim(),key=document.getElementById('adminPreviewKey').value;
+ const box=document.getElementById('adminPreviewResult');
+ try{
+  const rules=ADMIN_ROUTING_RULES.filter(rule=>String(rule.model||'').trim());
+  const preview=await postJSON('/admin/routing/preview',{model:model||'auto',...(key?{key_id:key}:{}),draft:{rules,tiers:RT_TIERS,policy:RT_POLICY}});
+  if(seq!==RT_PREVIEW_SEQ)return;
+  RT_PREVIEW=preview;adminRenderRouting();
+  const realm=preview.realm==='intl'?'国际版':preview.realm==='cn'?'国内版':'自动';
+  const tier=preview.tiers.find(t=>t.id===preview.active_tier);
+  box.textContent=[(CP_ROUTE_DIRTY?'草稿预览':'已保存方案')+' · '+(model||'Auto'),
+   '区域：'+realm,'模型规则：'+(preview.matched?.name||'网关默认'),
+   tier?'可用层：'+tier.name:'没有可用层',preview.blocked_reason,preview.note].filter(Boolean).join('\n');
+ }catch(e){if(seq!==RT_PREVIEW_SEQ)return;RT_PREVIEW=null;adminRenderRouting();box.textContent='预览失败：'+e.message;}
+}
 function adminPreviewRouting(){return rtRunPreview();}
-async function adminSaveRouting(btn){if(!RT_LOADED)return;btn.disabled=true;try{const r=await postJSON('/admin/routing/save',{rules:ADMIN_ROUTING_RULES,tiers:RT_TIERS,policy:RT_POLICY,revision:RT_REVISION});RT_TIERS=r.tiers;RT_POLICY=r.policy;RT_REVISION=r.revision;ADMIN_ROUTING_RULES=r.rules;RT_BASELINE=rtSnapshot();CP_ROUTING_BASELINE=JSON.stringify(ADMIN_ROUTING_RULES);rtDirty();adminRenderRouting();rtQueuePreview();toast('编排与网关策略已保存，立即生效','ok');}catch(e){toast('保存失败：'+e.message,'bad');}finally{btn.disabled=false;}}
-function cpDiscardRouting(){try{const old=JSON.parse(RT_BASELINE);RT_TIERS=old.tiers;RT_POLICY=old.policy;ADMIN_ROUTING_RULES=old.rules;}catch(e){return;}rtRenderPolicy();adminRenderRouting();rtQueuePreview();}
+async function adminSaveRouting(btn){
+ if(!RT_LOADED)return;
+ const emptyRule=ADMIN_ROUTING_RULES.findIndex(r=>!String(r.model||'').trim());
+ if(emptyRule>=0){
+  document.getElementById('rtAdvancedPanel').open=true;
+  document.getElementById('rtRuleModel'+emptyRule)?.focus();
+  toast('请填写模型名，匹配全部模型时可输入 *','warn');
+  return;
+ }
+ const sent=rtSnapshot(),draft=JSON.parse(sent),base=JSON.parse(RT_BASELINE);
+ const payload={rules:draft.rules,revision:RT_REVISION};
+ if(JSON.stringify(draft.tiers)!==JSON.stringify(base.tiers))payload.tiers=draft.tiers;
+ if(JSON.stringify(draft.policy)!==JSON.stringify(base.policy))payload.policy=draft.policy;
+ btn.disabled=true;
+ try{
+  const result=await postJSON('/admin/routing/save',payload);
+  const saved={rules:result.rules,tiers:result.board_enabled?result.tiers:draft.tiers,policy:result.policy};
+  RT_REVISION=result.revision;
+  RT_BASELINE=JSON.stringify(saved);
+  CP_ROUTING_BASELINE=JSON.stringify(saved.rules);
+  if(rtSnapshot()===sent){
+   ADMIN_ROUTING_RULES=saved.rules;RT_TIERS=saved.tiers;RT_POLICY=saved.policy;
+   rtAdvancedRules();
+  }
+  adminRenderRouting();rtQueuePreview();
+  toast('路由编排已保存','ok');
+ }catch(e){toast('保存失败：'+e.message,'bad');}finally{btn.disabled=false;}
+}
+function cpDiscardRouting(){try{const old=JSON.parse(RT_BASELINE);RT_TIERS=old.tiers;RT_POLICY=old.policy;ADMIN_ROUTING_RULES=old.rules;}catch(e){return;}rtRenderPolicy();adminRenderRouting();rtAdvancedRules();rtQueuePreview();}
 function adminAddRule(){rtAddTier();}
-function rtAdvancedRules(){const box=document.getElementById('rtAdvancedRules');box.innerHTML=ADMIN_ROUTING_RULES.length?ADMIN_ROUTING_RULES.map((r,i)=>'<div class="rt-advanced-row"><input aria-label="规则名称" value="'+esc(r.name)+'" oninput="ADMIN_ROUTING_RULES['+i+'].name=this.value;rtDirty()"><input aria-label="模型通配符" value="'+esc(r.model)+'" oninput="adminRuleChange('+i+',\'model\',this.value)"><select aria-label="规则区域" onchange="adminRuleChange('+i+',\'realm\',this.value)">'+[['','自动'],['cn','国内'],['intl','国际']].map(([v,t])=>'<option value="'+v+'" '+(r.realm===v?'selected':'')+'>'+t+'</option>').join('')+'</select><span>'+esc([...(r.groups||[]),...(r.accounts||[])].join(', ')||'账号范围不限')+'</span><button class="danger" onclick="ADMIN_ROUTING_RULES.splice('+i+',1);rtAdvancedRules();rtDirty();rtQueuePreview()">移除</button></div>').join(''):'<p class="hint">没有旧版精细匹配规则；账号层级对所有模型生效。</p>';}
+function rtAdvancedRules(){
+ const box=document.getElementById('rtAdvancedRules');
+ box.innerHTML=ADMIN_ROUTING_RULES.map((rule,index)=>{
+  const change=(field,property='value')=>'adminRuleChange('+index+',\''+field+'\',this.'+property+')';
+  const selected=(value)=>rule.realm===value?' selected':'';
+  const keys=RT_KEYS.map(k=>'<label><input type="checkbox" value="'+esc(k.id)+'" '+
+   ((rule.key_ids||[]).includes(k.id)?'checked':'')+' onchange="adminRuleScope('+index+',\'key_ids\',this)">'+esc(k.name||k.id)+'</label>').join('');
+  return '<article class="rt-advanced-row">'+
+   '<label>名称<input value="'+esc(rule.name)+'" oninput="'+change('name')+'"></label>'+
+   '<label>模型名或通配符<input id="rtRuleModel'+index+'" list="rtModelOptions" value="'+esc(rule.model)+'" oninput="'+change('model')+'"></label>'+
+   '<label>区域<select onchange="'+change('realm')+'"><option value=""'+selected('')+'>自动</option><option value="cn"'+selected('cn')+'>国内</option><option value="intl"'+selected('intl')+'>国际</option></select></label>'+
+   '<label>优先级（数字越小越优先）<input type="number" min="-10000" max="10000" value="'+esc(rule.priority)+'" oninput="'+change('priority')+'"></label>'+
+   '<label class="rt-rule-toggle"><input type="checkbox" '+(rule.enabled?'checked':'')+' onchange="'+change('enabled','checked')+'">启用</label>'+
+   '<button class="danger" onclick="rtRemoveAdvancedRule('+index+')">移除</button>'+
+   '<div class="rt-rule-scope"><p class="hint">区域选自动时，网关在有可用账号的区域间等概率选区。账号和分组取并集，并受全局账号编排和 Key 的账号范围约束。</p>'+
+   adminRuleSelectors(rule,index)+(keys?'<div class="admin-field">API Key（留空不限）<div class="admin-checkboxes">'+keys+'</div></div>':'')+'</div></article>';
+ }).join('')||'<p class="hint">还没有模型规则。</p>';
+}
 if(typeof window.addEventListener==='function')window.addEventListener('beforeunload',e=>{if(CP_ROUTE_DIRTY){e.preventDefault();e.returnValue='';}});
-function rtAddAdvancedRule(){ADMIN_ROUTING_RULES.push({id:rtUID(),name:"模型规则",enabled:true,model:"*",realm:"",groups:[],accounts:[],key_ids:[],strategy:"round-robin",priority:ADMIN_ROUTING_RULES.length});rtAdvancedRules();rtDirty();rtQueuePreview();}
+function rtAddAdvancedRule(){
+ if(!RT_LOADED)return;
+ const index=ADMIN_ROUTING_RULES.length;
+ const priority=Math.min(10000,Math.max(-1,...ADMIN_ROUTING_RULES.map(r=>r.priority))+1);
+ ADMIN_ROUTING_RULES.push({id:rtUID(),name:'新规则',enabled:true,model:'',realm:'',groups:[],accounts:[],key_ids:[],priority});
+ document.getElementById('rtAdvancedPanel').open=true;
+ rtAdvancedRules();cpRouteDirty();
+ const input=document.getElementById('rtRuleModel'+index);
+ input?.scrollIntoView({block:'center'});input?.focus({preventScroll:true});
+}
+function rtRemoveAdvancedRule(index){ADMIN_ROUTING_RULES.splice(index,1);rtAdvancedRules();cpRouteDirty();}
 function adminRenderApiExamples(){
   const box=document.getElementById('adminApiExamples');if(!box)return;
   const origin=location.origin,model='MODEL_ID';
@@ -7523,6 +7642,7 @@ function accountRow(a){
   // both the attribute and the quoted JS string. uid comes from an upstream
   // JWT; treat it as untrusted and keep it to a safe charset.
   const uidAttr = esc(String(a.uid || '').replace(/[^\w.@-]/g, ''));
+  const accountRefAttr = esc(a.uidHash || a.uid || '');
   const nameAttr = esc(String(a.nickname || '').replace(/["'\\<>]/g, ''));
   const usage = USAGE_BY_ACCOUNT[a.uid] || {};
   const _ckOff = (!a.enabled)
@@ -7595,7 +7715,7 @@ function accountRow(a){
     + '<div class="mono" style="color:var(--dim);font-size:11px">' + esc(a.uid.slice(0,8)) + ' · ' + esc(a.source) + ' · 到期 ' + esc(a.expiresIn || '?') + '</div>'
     + (a.machineId ? ('<div class="mono" style="color:var(--dim);font-size:10px;margin-top:2px" title="由账号UID稳定派生的专属设备码，防多号关联风控">设备码: ' + esc(a.machineId.slice(0,14)) + '...</div>') : '')
     + (a.note ? ('<div class="hint" style="margin:3px 0 0" title="备注（issue #69）"><span style="color:var(--accent)">备注</span> ' + esc(a.note) + '</div>') : '')
-    + '<div class="admin-row-group">组：' + esc(a.group || '未分组') + ' <button class="sec mini" data-uid="' + uidAttr + '" onclick="adminEditGroup(this.dataset.uid,this)">编辑组</button></div>'
+    + '<div class="admin-row-group">组：' + esc(a.group || '未分组') + ' <button class="sec mini" data-uid="' + accountRefAttr + '" onclick="adminEditGroup(this.dataset.uid)">编辑组</button></div>'
     + err + '</td>'
     + '<td style="text-align:center">' + state + _ckOff + '</td>'
     + '<td style="text-align:center;white-space:nowrap">' + accountGuardBadge(a) + '</td>'
@@ -7609,7 +7729,7 @@ function accountRow(a){
     +   '<div style="display:flex;gap:4px;justify-content:center">'
     +     '<button class="sec mini" onclick="toggleAccount(&quot;' + uidAttr + '&quot;,' + (!a.enabled) + ', this)">' + (a.enabled ? '停用' : '启用') + '</button>'
     +     '<button class="sec mini" onclick="testAccount(&quot;' + uidAttr + '&quot;, this)">测试</button>'
-    +     '<button class="sec mini" onclick="refreshOne(&quot;' + uidAttr + '&quot;, this)">刷新</button>'
+    +     '<button class="sec mini" data-uid="' + accountRefAttr + '" onclick="refreshOne(this.dataset.uid, this)">刷新凭证</button>'
     +     '<button class="sec mini" onclick="editAccountNote(&quot;' + uidAttr + '&quot;, this)">备注</button>'
     +   '</div>'
     +   '<div style="display:flex;gap:4px;justify-content:center">'
@@ -7813,8 +7933,9 @@ async function loadAccounts(){
     window.ACCOUNTS = acct.accounts || [];
     USAGE_BY_ACCOUNT = {};
     (byAcct.accounts || []).forEach(a => { USAGE_BY_ACCOUNT[a.account] = a; });
+    adminSyncGroups();
     renderAccounts();
-    adminSyncGroups(); adminRenderOverview();
+    adminRenderOverview();
     updateUI();
     // Auto-fetch credits once if not present
     if(window.ACCOUNTS.length && window.ACCOUNTS.some(a => !a.credits)){
@@ -7857,16 +7978,27 @@ async function toggleAccount(uid, enable, btn){
   }
 }
 async function refreshOne(uid, btn){
+  if(!uid){ toast('账号不存在', 'warn'); return; }
   if(btn){ btn.disabled = true; btn.textContent = '刷新中...'; }
   try{
     const r = await postJSON('/accounts/refresh', {uid: uid});
-    const ok = (r.results||[])[0];
-    toast(ok && ok.ok ? '账号凭证刷新成功' : ('刷新失败: ' + (ok && ok.error || '未知错误')), ok && ok.ok ? 'ok' : 'bad');
+    const result = (r.results || [])[0];
+    if(result?.ok?.skipped){
+      toast(result.ok.reason, 'warn');
+    }else if(result?.ok && !result.ok.error){
+      toast('账号凭证刷新成功', 'ok');
+    }else{
+      const skipped = (r.skipped || [])[0];
+      const reason = skipped?.reason === 'disabled' ? '账号已停用'
+        : skipped?.reason === 'no_credential' ? '账号缺少凭证'
+        : (result?.error || result?.ok?.error || '未知错误');
+      toast('刷新失败: ' + reason, 'bad');
+    }
     await loadAccounts();
   }catch(e){
     toast('刷新失败: ' + e.message, 'bad');
   }finally{
-    if(btn){ btn.disabled = false; btn.textContent = '刷新'; }
+    if(btn){ btn.disabled = false; btn.textContent = '刷新凭证'; }
   }
 }
 async function testAccount(uid, btn){

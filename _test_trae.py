@@ -714,7 +714,8 @@ def test_catalog():
     if not callable(payload_fn):
         skip("catalog_payload 快照口径", "catalog_payload 未交付（natie / task-4）")
     else:
-        for realm, expected in (("cn", 20), ("intl", 10)):
+        for realm in ("cn", "intl"):
+            expected = sum(bool(m.get("chat")) for m in cat.load_snapshot(realm)["models"])
             try:
                 payload = payload_fn(realm)
             except Exception as exc:               # noqa: BLE001
@@ -722,7 +723,7 @@ def test_catalog():
                 check("[%s] catalog_payload 可调用" % realm, False, exc)
             rows = payload.get("data") or []
             check("[%s] 快照口径 %d 条（离线确定）" % (realm, expected),
-                  payload.get("count") == expected and len(rows) == expected,
+                  payload.get("count") == len(rows) == expected > 0,
                   (payload.get("count"), len(rows)))
             check("[%s] payload 带 catalog_source" % realm,
                   bool(payload.get("catalog_source")), payload.get("catalog_source"))
@@ -742,12 +743,12 @@ def test_catalog():
         check("resolve deepseek-V3 精确优先（不再猜 V3.1）",
               resolve("deepseek-V3", realm="cn") == "deepseek-V3",
               resolve("deepseek-V3", realm="cn"))
-        check("resolve Claude-Opus-4.7 -> aws_claude_4.7_opus（intl）",
-              resolve("Claude-Opus-4.7", realm="intl") == "aws_claude_4.7_opus",
-              resolve("Claude-Opus-4.7", realm="intl"))
+        check("resolve GPT-6.2-Astra -> gpt-6.2-astra（intl）",
+              resolve("GPT-6.2-Astra", realm="intl") == "gpt-6.2-astra",
+              resolve("GPT-6.2-Astra", realm="intl"))
         check("resolve 同义名不带 realm 也命中 intl 真名",
-              resolve("Claude-Opus-4.7") == "aws_claude_4.7_opus",
-              resolve("Claude-Opus-4.7"))
+              resolve("GPT-6.2-Astra") == "gpt-6.2-astra",
+              resolve("GPT-6.2-Astra"))
 
 
 # ===========================================================================
@@ -781,6 +782,9 @@ def test_routing():
             check("国内独占 %s -> cn" % key, excl(key) == "cn", excl(key))
         else:
             skip("国内独占 -> cn", "目录未声明 CN_EXCLUSIVE")
+        check("两区都有的 Seed-2.1-Turbo 显示名不判独占",
+              excl("Seed-2.1-Turbo") == "")
+        check("两区共享的 Kimi-K3 不按前缀判独占", excl("Kimi-K3") == "")
         check("未知模型不误判独占", excl("no-such-model-xyz") == "",
               excl("no-such-model-xyz"))
         check("空模型不误判独占", excl("") == "", excl(""))

@@ -119,6 +119,7 @@ REALMS = {
 }
 
 PATH_CHAT = "/api/ide/v1/llm_raw_chat"
+PATH_SOLO_CHAT = "/api/agent/v3/llm_utils_chat"
 PATH_MODEL_LIST = "/api/ide/v1/model_list"
 PATH_SESSION_USAGE = "/api/v1/commercial/get_session_usage"
 PATH_ACTIVITY = "/api/v1/commercial/get_user_activity"
@@ -338,8 +339,36 @@ def realm_of(account):
     return "intl"
 
 
+def _intl_us_cluster(account):
+    """INTL 账号属于哪个集群：US 或 SG（默认）。
+
+    实测（2026-11-23）：SG 账号的 token 打到 *.traeapi.us 回 1001
+    「not able to authenticate you」，同一 token 打 *.trae.ai 集群正常出流；
+    US 账号则相反（DSH issue #66 同结论）。区域声明 userRegion.region
+    优先，账号 host 后缀兜底。
+    """
+    account = _as_mapping(account)
+    region = str((account.get("user_region") or account.get("userRegion") or {})
+                 .get("region") if isinstance(account.get("user_region")
+                                              or account.get("userRegion"),
+                                              dict) else
+                 (account.get("user_region") or account.get("userRegion") or "")
+                 ).strip().lower()
+    if region == "us":
+        return True
+    host = str(account.get("host") or "").strip().lower()
+    if "traeapi.us" in host:
+        return True
+    return False
+
+
 def _hosts(account, realm, base="core"):
-    """候选基址：账号显式 override > 区域主选 > 区域备选（去重保序）。"""
+    """候选基址：账号显式 override > 区域主选 > 区域备选（去重保序）。
+
+    INTL 按账号集群选主选：US 账号走 *.traeapi.us，SG/默认账号走
+    *.trae.ai（core-normal.trae.ai + coresg-normal.trae.ai），避免把
+    SG token 发到 US 集群吃 1001 鉴权拒绝。
+    """
     account = _as_mapping(account)
     realm = normalize_realm(realm)
     cfg = REALMS[realm]
@@ -355,6 +384,15 @@ def _hosts(account, realm, base="core"):
         "pay": (cfg["pay"], cfg.get("pay_fallbacks") or ()),
         "ug": (cfg.get("ug") or cfg["account"], cfg.get("ug_fallbacks") or ()),
     }[base]
+    if realm == "intl" and not _intl_us_cluster(account):
+        # SG / 默认集群：.ai 主机优先；US 主机只在网络级故障时兜底
+        if base == "core":
+            primary, fallbacks = ("https://core-normal.trae.ai",
+                                  ("https://coresg-normal.trae.ai",
+                                   "https://core-normal.traeapi.us"))
+        elif base in ("pay", "ug"):
+            primary, fallbacks = ("https://grow-normal.trae.ai",
+                                  ("https://grow-normal.traeapi.us",))
     hosts = []
     for key in overrides:
         value = str((account or {}).get(key) or "").strip()
@@ -587,7 +625,10 @@ def auth_headers(account, realm=None):
         "Accept": "application/json",
         "User-Agent": REALMS[realm]["ua"],
     }
-    headers.update(trae_fingerprint.trae_device_headers(_uid(account)))
+    # INTL 风控实测（2026-11-23）：SG 账号带 X-Device-* 指纹头打 *.trae.ai
+    # 回 4015，同一请求去掉这些头即可正常出流；CN 保持指纹头不变。
+    if realm != "intl":
+        headers.update(trae_fingerprint.trae_device_headers(_uid(account)))
     # Browser OAuth binds the token to this session device; do not replace it
     # with the UID-derived legacy identity after account persistence/restart.
     if account.get("device_id"):
@@ -700,7 +741,7 @@ def build_chat_body(model, messages, **opts):
 # ---------------------------------------------------------------------------
 def open_chat(account, realm=None, body=None, timeout=DEFAULT_TIMEOUT,
               headers_extra=None, proxy=None):
-    """POST llm_raw_chat，返回未读取的原始 response（流式，调用方负责关闭）。
+    """Open the appropriate Trae SSE endpoint. The caller owns the response.
 
     只在"连不上"时切换备选主机；HTTP 状态码/业务错误立即抛 UpstreamError，
     避免把 4015 风控误当成网络抖动反复重放。
@@ -713,7 +754,16 @@ def open_chat(account, realm=None, body=None, timeout=DEFAULT_TIMEOUT,
     realm = normalize_realm(realm or realm_of(account))
     if body is None:
         raise ValueError("body 不能为空")
-    # 国际版直连：raw_chat 使用当前客户端版本头 + Bearer（见下方 auth）。
+    path = PATH_CHAT
+    if realm == "intl" and isinstance(body, dict) and body.get("model_name") == "Dola-Seed-2.0-Code":
+        # Seed-2.1-Turbo is in the international SOLO Agent catalog. Raw chat returns 4023.
+        body = body.copy()
+        model = body.pop("model_name")
+        path = PATH_SOLO_CHAT
+        body.update(function="solo_agent_remote", config_name=model, model=model)
+        parameters = body.get("parameters")
+        if isinstance(parameters, dict) and parameters.get("max_tokens") is not None:
+            body.setdefault("max_tokens", parameters["max_tokens"])
     if isinstance(body, (bytes, bytearray)):
         data = bytes(body)
     elif isinstance(body, str):
@@ -748,7 +798,7 @@ def open_chat(account, realm=None, body=None, timeout=DEFAULT_TIMEOUT,
     last_exc = None
     attempts = []
     for host in hosts:
-        url = host + PATH_CHAT
+        url = host + path
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         attempts.append(url)
         try:

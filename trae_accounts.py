@@ -91,7 +91,7 @@ REFRESH_FAIL_BACKOFF_MAX = 3600
 
 TOKEN_PREFIX_KEEP = 3
 
-# 每日限额护栏（trae_settings.limits_data 的键；credit 类在 Trae 无口径，恒 0=关）
+# 账号限额与临期调度设置（trae_settings.limits_data 的键）。
 LIMIT_KEYS = ("reserve_credits", "daily_token_limit", "daily_credit_limit",
               "model_daily_token_limit", "expiring_window_days")
 LIMIT_SCOPES = ("global", "intl", "cn")
@@ -928,8 +928,8 @@ class Account(object):
 
     持久化字段（写进 accounts/<uid>.json）：
       uid / realm / token / refresh_token / expired_at / refresh_expired_at /
-      host / user_region / account / enabled / disabled_models / weight /
-      proxy / last_error / source / added_at / updated_at / last_ok_at /
+      host / user_region / account / group / enabled / disabled_models / weight /
+      note / proxy / last_error / source / added_at / updated_at / last_ok_at /
       last_error_at / cooldown_until / breaker_until / fails / usage /
       entitlement / usage_updated_at / token_release_at / extra
 
@@ -985,6 +985,8 @@ class Account(object):
         if self.weight <= 0:
             self.weight = 1.0
 
+        self.group = str(data.get("group") or "")
+        self.note = str(data.get("note") or "")
         self.source = str(data.get("source") or "desktop")
         self.added_at = normalize_epoch(data.get("added_at") or data.get("addedAt")) \
             or int(_now())
@@ -1012,6 +1014,7 @@ class Account(object):
 
         # 运行期状态（不落盘）
         self.model_cooldowns = {}
+        self.quota_cooldowns = {}
         self.inflight = 0
         self._proxy_effective = ""
         self._lock = threading.RLock()
@@ -1031,6 +1034,8 @@ class Account(object):
             "host": self.host,
             "user_region": self.user_region,
             "account": self.account,
+            "group": self.group,
+            "note": self.note,
             "enabled": bool(self.enabled),
             "disabled_models": list(self.disabled_models),
             "weight": self.weight,
@@ -1344,7 +1349,32 @@ class Account(object):
     def model_cooling(self, model, now=None):
         if not model:
             return False
-        return self.model_cooldowns.get(str(model), 0.0) > (now or _now())
+        now = now or _now()
+        return (self.model_cooldowns.get(str(model), 0.0) > now
+                or self.quota_cooling(model, now=now))
+
+    def quota_cooling(self, model, now=None):
+        return self.quota_cooldown_remaining(model, now=now) > 0
+
+    def quota_cooldown_remaining(self, model, now=None):
+        if not model or not self.quota_cooldowns:
+            return 0
+        from trae_catalog import resolve_upstream_key
+
+        key = resolve_upstream_key(model, realm=self.realm).lower()
+        return max(0, self.quota_cooldowns.get(key, 0.0) - (now or _now()))
+
+    def cool_quota(self, model, seconds):
+        from trae_catalog import resolve_upstream_key
+
+        key = resolve_upstream_key(model, realm=self.realm).lower()
+        with self._lock:
+            now = _now()
+            self.quota_cooldowns = {
+                model_key: deadline for model_key, deadline in self.quota_cooldowns.items()
+                if deadline > now
+            }
+            self.quota_cooldowns[key] = max(self.quota_cooldowns.get(key, 0.0), now + seconds)
 
     def in_cooldown(self, now=None):
         now = now or _now()
@@ -1451,6 +1481,7 @@ class Account(object):
         self.cooldown_until = 0.0
         self.breaker_until = 0.0
         self.model_cooldowns = {}
+        self.quota_cooldowns = {}
         self.save()
 
     # -- 刷新（委托 trae_client，轮换原子回写）----------------------------
@@ -1609,14 +1640,18 @@ class Account(object):
 
     # -- 配额字段（由 trae_tasks 填充）-----------------------------------
     def set_usage(self, usage=None, entitlement=None, persist=True):
-        if isinstance(usage, dict):
-            self.usage = dict(usage)
-            self.usage_updated_at = int(_now())
-        if isinstance(entitlement, dict):
-            self.entitlement = dict(entitlement)
-            self.usage_updated_at = int(_now())
-        if persist:
-            self.save()
+        with self._lock:
+            if isinstance(usage, dict):
+                self.usage = dict(usage)
+                self.usage_updated_at = int(_now())
+            if isinstance(entitlement, dict):
+                from trae_tasks import record_credit_usage_sample
+
+                self.entitlement = dict(entitlement)
+                self.usage_updated_at = int(_now())
+                record_credit_usage_sample(self, self.entitlement, self.usage_updated_at)
+            if persist:
+                self.save()
         return self.public()
 
     # -- 并发闸门 --------------------------------------------------------
@@ -1689,6 +1724,9 @@ class Account(object):
         return "ok"
 
     def public(self, now=None):
+        # trae_tasks imports the account model, so resolve it when building the view.
+        from trae_tasks import checkin_day_key, checkin_view
+
         now = now or _now()
         token_info = redact_token(self.token)
         refresh_info = redact_token(self.refresh_token)
@@ -1698,6 +1736,11 @@ class Account(object):
             "uid": mask_uid(self.uid),
             "uidTail": uid_tail(self.uid),
             "uidHash": uid_digest(self.uid),
+            # 看板账号表读的展示字段：名称 / 搜索 / 排序 / 删除确认读 nickname，
+            # 「编辑组」「备注」读 group / note
+            "nickname": self.nickname,
+            "group": self.group,
+            "note": self.note,
             "realm": self.realm,
             "realmName": get_realm_config(self.realm)["name"],
             "host": self.host,
@@ -1742,6 +1785,7 @@ class Account(object):
             "usage": self.usage,
             "entitlement": self.entitlement,
             "credits": self._credit_view(self),
+            "checkinState": checkin_view(self, checkin_day_key(now))["state"],
             "intlQuota": (self.extra or {}).get("intl_quota"),
             "intlQuotaState": self._intl_quota_state(
                 (self.extra or {}).get("intl_quota")),
@@ -2226,11 +2270,22 @@ class AccountPool(object):
                     self._weights.pop(uid, None)
         return winner
 
+    def _credits_expire_within_window(self, account, now):
+        days = self.limit_for("expiring_window_days", account.realm)
+        if days <= 0:
+            return False
+        from trae_tasks import credit_packs
+
+        deadline = now + days * 86400
+        return any(pack["remain"] > 0 and now < pack["expires_at"] <= deadline
+                   for pack in credit_packs(account, now=now))
+
     def pick(self, realm=None, exclude=None, model=None, session_key=None,
-             now=None, ignore_inflight=False):
+             now=None, ignore_inflight=False, allowed_uids=None):
         """选一个可用账号。
 
-        优先级：会话粘性 > 未饱和（并发上限）> 加权轮转。
+        已绑定的可用会话沿用原账号。其余请求在可用、未饱和的账号中
+        优先选择有临期积分余额的账号，再按权重轮转。
         全部饱和时返回 None（并发上限是硬闸门：调用方据此返回 429/503，
         或在已知会立刻占用 slot 的场景传 ignore_inflight=True 自行把关）。
         """
@@ -2238,7 +2293,7 @@ class AccountPool(object):
         exclude = set(exclude or ())
         if session_key:
             bound = self.affinity.get(session_key)
-            if bound and bound not in exclude:
+            if bound and bound not in exclude and (allowed_uids is None or bound in allowed_uids):
                 account = self.get(bound)
                 if account and account.ready(model=model, now=now) \
                         and (not realm or account.realm == realm):
@@ -2248,20 +2303,22 @@ class AccountPool(object):
                     self.affinity.unbind(session_key)
 
         pool = [a for a in self.by_realm(realm)
-                if a.uid not in exclude and a.ready(model=model, now=now)]
+                if a.uid not in exclude and (allowed_uids is None or a.uid in allowed_uids)
+                and a.ready(model=model, now=now)]
         if not pool:
             return None
         if not ignore_inflight:
             pool = [a for a in pool if not self._saturated(a)]
-        chosen = self._weighted_pick(pool)
+        expiring = [a for a in pool if self._credits_expire_within_window(a, now)]
+        chosen = self._weighted_pick(expiring or pool)
         if chosen is not None and session_key:
             self.affinity.bind(session_key, chosen.uid)
         return self._apply_egress(chosen)
 
     def pick_for_session(self, realm=None, session_key=None, exclude=None,
-                         model=None):
+                         model=None, allowed_uids=None):
         return self.pick(realm=realm, exclude=exclude, model=model,
-                         session_key=session_key)
+                         session_key=session_key, allowed_uids=allowed_uids)
 
     # -- 刷新 ------------------------------------------------------------
     def refresh_account(self, uid, client=None, force=True):
@@ -2614,6 +2671,9 @@ class AccountPool(object):
                 account.enabled = existing.enabled
                 account.weight = existing.weight
                 account.disabled_models = existing.disabled_models
+                # 桌面凭证文件里没有分组 / 备注：覆盖导入时沿用池内已有的
+                account.group = existing.group
+                account.note = existing.note
                 self.accounts[self.accounts.index(existing)] = account
                 account.save(self.dir)
                 updated += 1
@@ -2676,15 +2736,15 @@ class AccountPool(object):
 
     def guard(self, account, model=None, realm=None, tokens=0,
               ledger_reader=None):
-        """每日限额护栏：返回 (ok, code, message)。
+        """账号限额护栏：返回 (ok, code, message)。
 
         数据源：usage/usage.jsonl 当天该账号（+模型）token 合计，文件不存在
         视为 0；也可注入 ledger_reader(uid, model) -> int（测试/自定义账本）。
         规则：
+          reserve_credits>0          且 已知剩余积分 <= 阈值 -> 拦截
           daily_token_limit>0        且 今日+本次 > 上限 -> 拦截
           model_daily_token_limit>0  且 该模型今日+本次 > 上限 -> 拦截
-          expiring_window_days>0     且 access token 剩余天数 < N -> 拦截（提示续期）
-        daily_credit_limit / reserve_credits 在 Trae 无积分口径，恒 0（关闭）。
+        daily_credit_limit 尚未接入。
         """
         if account is None:
             return True, "", ""
@@ -2695,9 +2755,18 @@ class AccountPool(object):
         except (TypeError, ValueError):
             tokens = 0
 
+        reserve = self.limit_for("reserve_credits", realm)
+        if reserve > 0:
+            from trae_tasks import credit_balance_for_routing
+
+            balance = credit_balance_for_routing(account)
+            if balance is not None and balance <= reserve:
+                return False, "reserve_credits", (
+                    "账号 %s 剩余积分 %.2f，已达到保留阈值 %d"
+                    % (mask_uid(uid), balance, reserve))
+
         daily = self.limit_for("daily_token_limit", realm)
         model_daily = self.limit_for("model_daily_token_limit", realm)
-        window_days = self.limit_for("expiring_window_days", realm)
 
         if daily > 0:
             used = self._ledger_tokens(uid, None, ledger_reader)
@@ -2711,12 +2780,6 @@ class AccountPool(object):
                 return False, "model_daily_token_limit", (
                     "账号 %s 今日模型 %s 已用 %d / 上限 %d（本次 +%d）"
                     % (mask_uid(uid), model, used_model, model_daily, tokens))
-        if window_days > 0 and getattr(account, "expired_at", 0):
-            remaining = (float(account.expired_at) - _now()) / 86400.0
-            if remaining < float(window_days):
-                return False, "expiring_soon", (
-                    "账号 %s 的 access token 仅剩 %.1f 天（阈值 %d 天），请续期"
-                    % (mask_uid(uid), max(0.0, remaining), window_days))
         return True, "", ""
 
     def _ledger_tokens(self, uid, model=None, ledger_reader=None):
@@ -2796,7 +2859,7 @@ def _safe_uid(uid):
 # ---------------------------------------------------------------------------
 EXPORT_FORMAT = "trae-accounts"
 EXPORT_VERSION = 1
-_RUNTIME_FIELDS = ("path", "model_cooldowns", "inflight")
+_RUNTIME_FIELDS = ("path", "model_cooldowns", "quota_cooldowns", "inflight")
 
 
 def account_to_export(account):

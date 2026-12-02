@@ -32,6 +32,7 @@ trae_client 存在时优先使用它（协议客户端），缺失时回落到�
 import argparse
 import base64
 import hashlib
+import random
 import shutil
 import tarfile
 import tempfile
@@ -52,6 +53,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import subprocess
+from math import ceil, isfinite
 
 import trae_accounts
 import trae_agents
@@ -310,7 +312,7 @@ def _model_needs_upgrade(model, realm):
 def detect_model_realm(model_id):
     """模型 -> 出口区域（**纯数据判断，不查账号可用性**）。
 
-    优先级：区域独占硬表 > 清单驱动自动路由（步1）> 全局开关。
+    优先级：模型独占区域 > 清单驱动自动路由（步1）> 全局开关。
     清单驱动只在「该模型只在一个区域存在」时换区；双区都有的模型维持当前区
     （判不出就不猜 —— 双区同名模型物理上无法靠名字区分，见评估 §2）。
     账号可用性不在这里判（那会污染 row_matches_realm 等纯统计路径），
@@ -379,8 +381,6 @@ def fallback_realm_by_accounts(realm, model):
 # 目前双区模型清单不同（源自官方 catalog 快照差集），独占表给区域特供模型。
 INTL_EXCLUSIVE_PREFIXES = getattr(trae_catalog, "INTL_EXCLUSIVE_PREFIXES", ())
 CN_EXCLUSIVE_PREFIXES = getattr(trae_catalog, "CN_EXCLUSIVE_PREFIXES", ())
-INTL_EXCLUSIVE = getattr(trae_catalog, "INTL_EXCLUSIVE", set())
-CN_EXCLUSIVE = getattr(trae_catalog, "CN_EXCLUSIVE", set())
 
 
 def exclusive_realm(model_id):
@@ -393,11 +393,25 @@ def exclusive_realm(model_id):
     m = str(model_id).lower()
     if m.startswith("qoder/"):
         return "cn"
+    # 精确上游 key 优先，避免被另一侧的模糊别名覆盖。
+    name = str(model_id).strip()
+    key_name = name.rsplit(" (", 1)[0] if name.endswith(")") else name
+    realm_keys = {realm: trae_catalog.realm_keys(realm) for realm in ("cn", "intl")}
+    exact = [realm for realm, keys in realm_keys.items() if key_name in keys]
+    if exact:
+        return exact[0] if len(exact) == 1 else ""
+
+    # 同名显示名可以在两区各自解析，按请求所选区域使用。
+    matches = [realm for realm, keys in realm_keys.items()
+               if trae_catalog.resolve_upstream_key(name, realm=realm) in keys]
+    if matches:
+        return matches[0] if len(matches) == 1 else ""
+
     resolved = trae_catalog.resolve_upstream_key(model_id).lower()
     for cand in (resolved, m):
-        if cand in INTL_EXCLUSIVE or cand.startswith(INTL_EXCLUSIVE_PREFIXES):
+        if cand.startswith(INTL_EXCLUSIVE_PREFIXES):
             return "intl"
-        if cand in CN_EXCLUSIVE or cand.startswith(CN_EXCLUSIVE_PREFIXES):
+        if cand.startswith(CN_EXCLUSIVE_PREFIXES):
             return "cn"
     return ""
 
@@ -476,9 +490,11 @@ TRAE_REALMS = {
         "ai_region": "CN",
     },
     "intl": {
-        "core": "https://core-normal.traeapi.us",
-        "core_fallbacks": ("https://core-normal.trae.ai",
-                           "https://coresg-normal.trae.ai"),
+        # SG/默认账号走 .ai 集群（实测 2026-11-23：SG token 打 traeapi.us
+        # 回 1001 鉴权拒绝）；US 账号由 trae_client 按区域声明选 traeapi.us。
+        "core": "https://core-normal.trae.ai",
+        "core_fallbacks": ("https://coresg-normal.trae.ai",
+                           "https://core-normal.traeapi.us"),
         "account": "https://grow-normal.trae.ai",
         "ua": "Trae/3.6.2",
         "version_code": "20260212",
@@ -531,9 +547,11 @@ class TerminalProviderError(UpstreamStatus):
 
 class ProviderQuota(TerminalProviderError):
     provider_code = 4008
+    cooldown_seconds = 7200
 
-    def __init__(self):
+    def __init__(self, retry_after=None):
         super().__init__(429, "Trae 4008: upstream quota exhausted; wait for quota to reset.")
+        self.retry_after = self.cooldown_seconds if retry_after is None else retry_after
 
 
 class ProviderRisk(TerminalProviderError):
@@ -1664,25 +1682,14 @@ def account_fetch_credits(account):
                 try:
                     st = fn(account, realm="cn")
                     if isinstance(st, dict) and st.get("credits") is not None:
-                        extra = getattr(account, "extra", None)
-                        if not isinstance(extra, dict):
-                            extra = {}
-                            account.extra = extra
-                        extra["checkin"] = {
-                            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            "checked_in": bool(st.get("checked_in")),
-                            "credits": int(st.get("credits") or 0),
-                            "earned_credit": 0,
-                        }
+                        # 统一走 trae_tasks.store_checkin_result：以前这里整份覆盖
+                        # extra.checkin，会把签到日明细（连续天数）一并抹掉。
+                        import trae_tasks
+                        trae_tasks.store_checkin_result(account, st)
                 except Exception as exc:
                     errors.append("checkin_status: %s" % str(exc)[:160])
-    if isinstance(raw_usage, dict):
-        account.usage = raw_usage
-    if isinstance(raw_ent, dict):
-        account.entitlement = raw_ent
-    account.usage_updated_at = time.time()
     try:
-        account.save()
+        account.set_usage(usage=raw_usage, entitlement=raw_ent)
     except Exception as exc:
         errors.append("save: %s" % str(exc)[:160])
     view = account_credit_view(account)
@@ -1821,6 +1828,125 @@ def credits_summary():
         "accounts": rows,
         "note": _CREDITS_SUMMARY_NOTE,
     }
+
+
+_TOKEN_USAGE_STALE_AFTER = 3600.0
+_TOKEN_USAGE_REFRESH = {"at": 0.0}
+
+
+def token_usage_fresh():
+    """True when upstream credit refresh ran within the TTL (or is allowed).
+
+    New API 的 channel billing 每次“测试余额”都会打 /api/usage/token/。这里
+    只读快照是正常路径；到期的快照放行**一次** /accounts/credits 逐号强刷，
+    完成后重新锁定 TTL，避免轮询方把刷新接口打爆。
+    """
+    now = time.time()
+    return (now - _TOKEN_USAGE_REFRESH["at"]) < _TOKEN_USAGE_STALE_AFTER
+
+
+def token_usage_summary(refresh=False):
+    """New API-compatible token usage view.
+
+    new-api 的 channel billing 只认 /api/usage/token/ 的 code/message/data
+    信封，并用 data.total_available + unlimited_quota 判断剩余额度；这里不
+    加 user_quota，避免把“账号池总积分”再被上游按 min() 错误截断。
+
+    refresh=True 只表示“快照过期，本次允许强刷一次”；若强刷失败仍继续返回
+    本地快照，让兼容端点拿到可用余额而不是 502。
+    """
+    if refresh:
+        try:
+            targets, _skipped = _refreshable_accounts(
+                POOL.accounts if POOL else [])
+            for account in targets:
+                account_fetch_credits(account)
+        except Exception as exc:
+            log("token usage refresh failed: %s" % exc, level="WARN")
+        finally:
+            _TOKEN_USAGE_REFRESH["at"] = time.time()
+    summary = credits_summary()
+    total_available = summary.get("totals", {}).get("remain", 0)
+    if not isinstance(total_available, (int, float)) or isinstance(
+            total_available, bool):
+        total_available = 0
+    total_used = 0.0
+    for row in summary.get("accounts") or []:
+        used = row.get("credits_used")
+        if isinstance(used, (int, float)) and not isinstance(used, bool):
+            total_used += float(used)
+    total_used = round(total_used, 2)
+    return {
+        "code": True,
+        "message": "ok",
+        "data": {
+            "object": "token_usage",
+            "name": "trae2api credits",
+            "total_granted": round(total_available + total_used, 2),
+            "total_used": total_used,
+            "total_available": round(total_available, 2),
+            "unlimited_quota": False,
+            "model_limits_enabled": False,
+            "expires_at": 0,
+        },
+    }
+
+
+def usage_remaining():
+    """Project remaining credits from the last 24 hours of local request usage."""
+    import trae_tasks
+
+    accounts = list(POOL.accounts) if POOL else []
+    realms_by_uid = {}
+    for account in accounts:
+        realms_by_uid.setdefault(account.uid, set()).add(account.realm)
+
+    rows_by_account = {}
+    for account in accounts:
+        if not account.enabled:
+            continue
+        balance = trae_tasks._live_entitlement(account)
+        if balance.get("unit") != "credits" or balance.get("billing") == "dollar":
+            continue
+        rows_by_account[(account.uid, account.realm)] = {
+            "account": account_label(account), "remain": max(0, balance["remain"]),
+            "used_24h_credit": 0.0, "used_24h_tokens": 0, "days_left": None,
+        }
+
+    now = time.time()
+    if rows_by_account:
+        for entry in _iter_usage_rows_since(now - 86400):
+            if entry.get("error") or entry["at"] > now:
+                continue
+            uid = entry.get("account")
+            realm = entry.get("realm")
+            if not realm and len(realms_by_uid.get(uid, ())) == 1:
+                realm = next(iter(realms_by_uid[uid]))
+            row = rows_by_account.get((uid, realm))
+            if row is None or entry.get("usage_missing"):
+                continue
+            row["used_24h_tokens"] += _usage_int(entry.get("total_tokens"))
+            credit = trae_tasks._as_number(entry.get("credit"))
+            if credit is not None and isfinite(credit) and credit > 0:
+                row["used_24h_credit"] += credit
+
+    for account in accounts:
+        row = rows_by_account.get((account.uid, account.realm))
+        if row is None:
+            continue
+        rate = (trae_tasks.estimated_daily_credit_usage(account, now)
+                or row["used_24h_credit"])
+        if rate:
+            days = row["remain"] / rate
+            if isfinite(days):
+                row["days_left"] = days
+        row["used_24h_credit"] = round(rate, 6)
+    rows = list(rows_by_account.values())
+    rows.sort(key=lambda row: (row["days_left"] is None, row["days_left"] or 0,
+                               row["account"]))
+    return {"ok": True, "rows": rows, "active_accounts": len(accounts),
+            "days_left": rows[0]["days_left"] if rows else None,
+            "daily_rate": round(sum(row["used_24h_credit"] for row in rows), 6)}
 
 
 def usage_by_account(ttl=10, range=None, since=None, until=None):
@@ -3225,7 +3351,7 @@ def refresh_model_discovery(realm=None):
         for key, meta in _overlay_models(r):
             if key not in known:
                 rows.append({"key": key, "meta": meta})
-        # 首次没有 overlay 时把本地快照也记一份，面板能看到“10 个快照模型”；
+        # 首次没有 overlay 时把本地快照也记一份，面板能看到快照模型；
         # 已有动态 overlay 时不覆盖，避免动态发现的新模型被快照冲掉。
         if not load_discovery(r).get("count"):
             save_discovery(r, rows, source="snapshot")
@@ -6503,6 +6629,13 @@ def trae_exc_code_detail(exc):
 TRAE_CLIENT_FAULT_CODES = (4001, 4023)
 
 
+def _is_trae_client_fault(status, detail):
+    if status in TRAE_CLIENT_FAULT_CODES:
+        return True
+    match = re.match(r"trae (\d+)\b", detail, re.IGNORECASE)
+    return status == 400 and match is not None and int(match[1]) in TRAE_CLIENT_FAULT_CODES
+
+
 class SlottedResponse(object):
     """上游响应代理：持有账号并发槽，close 时释放。
 
@@ -7340,7 +7473,7 @@ def _realm_ready_total(realm, model=None):
         return 1
 
 
-def _short_error_cooldown_wait(realm, model, exclude=None):
+def _short_error_cooldown_wait(realm, model, exclude=None, allowed_uids=None):
     """账号级短冷却（含**预算内**的模型级频控窗）的最短剩余秒数；不适用返回 0。
 
     两条冷却来源**一起收集、取最小值**（#29 起）：
@@ -7362,7 +7495,7 @@ def _short_error_cooldown_wait(realm, model, exclude=None):
     for a in POOL.accounts:
         if a.realm != realm or not a.enabled or not a.access_token:
             continue
-        if a.uid in exclude:
+        if a.uid in exclude or (allowed_uids is not None and a.uid not in allowed_uids):
             continue
         m_remain = a.model_cooldowns.get(model, 0.0) - now
         if m_remain > 0:
@@ -7539,9 +7672,8 @@ def friendly_upstream_error(code, detail):
                 "这不是 4015 风控。上游详情：%s" % (detail[:240] or "(无详情)"),
                 "quota_exceeded")
     if "trae 4023" in detail or "model_unknown" in detail:
-        return ("上游不认识该模型（Trae 4023）。若 /v1/models 里该条 "
-                "available=false / catalog_only=true，表示目录里有、但当前账号的 "
-                "model_list 未返回它（套餐/账号未开通）；否则请检查 id 是否拼错。"
+        return ("当前 Trae 上游通道未识别该模型（4023）。请核对 /v1/models "
+                "中的 upstream_key、所属区域及 access。catalog_only=true 表示该条来自客户端目录。"
                 "上游详情：%s" % (detail[:200] or "(无详情)"), "model_unknown")
     if "trae 4001" in detail or "invalid_request" in detail:
         return ("请求参数非法（Trae 4001）：检查 messages 的 parts 结构与模型名。"
@@ -7589,15 +7721,37 @@ def _note_provider_risk(account, exc, model):
             % (account.uid[:8], exc.provider_code), level="WARN", tag="chat")
 
 
+def _note_provider_quota(account, exc, model):
+    if account is not None:
+        account.cool_quota(model, exc.cooldown_seconds)
+        exc.account = account
+
+
+def _quota_wait_in_pool(realm, model, allowed_uids):
+    if POOL is None:
+        return 0
+    waits = (
+        a.quota_cooldown_remaining(model) for a in POOL.accounts
+        if a.realm == realm and a.enabled and a.access_token
+        and (allowed_uids is None or a.uid in allowed_uids)
+    )
+    return ceil(min((wait for wait in waits if wait > 0), default=0))
+
+
 def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None):
     """Apply account state for a non-200 SSE envelope."""
     if isinstance(exc, ProviderRisk):
         _note_provider_risk(account, exc, model)
         return
     if isinstance(exc, ProviderQuota):
+        _note_provider_quota(account, exc, model)
         return
     detail = getattr(exc, "detail", "") or ""
     if "4008" in detail or "exceeded the quota" in detail.lower():
+        return
+    status_int = _to_int_status(getattr(exc, "status", 502))
+    if _is_trae_client_fault(status_int, detail):
+        # Invalid model/request errors leave other requests on this account usable.
         return
     if isinstance(exc, InvalidToolArguments):
         # issue #37：坏参数是模型生成内容的问题，**不是账号不可用**——
@@ -7605,8 +7759,6 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
         return
     if not account or not hasattr(account, "note_error"):
         return
-    status_int = _to_int_status(getattr(exc, "status", 502))
-    detail = getattr(exc, "detail", "") or ""
     if session_key and POOL:
         try:
             POOL.affinity.unbind(session_key)
@@ -7691,7 +7843,7 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
 
 
 def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
-                                  holder, account):
+                                  holder, account, allowed_uids=None):
     """非流式：流内瞬时错误信封 / 传输抖动 -> 重开上游重新聚合。
 
     仅用于客户端尚未收到任何字节的非流式路径。返回 (chat_obj, account)：
@@ -7718,7 +7870,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = open_upstream(
-                        payload, session_key=session_key, target_realm=realm)
+                        payload, session_key=session_key, target_realm=realm,
+                        allowed_uids=allowed_uids)
                 except TerminalProviderError:
                     raise
                 except Exception as reopen_exc:
@@ -7742,7 +7895,8 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = open_upstream(
-                        payload, session_key=session_key, target_realm=realm)
+                        payload, session_key=session_key, target_realm=realm,
+                        allowed_uids=allowed_uids)
                 except TerminalProviderError:
                     raise
                 except Exception as reopen_exc:
@@ -7817,7 +7971,8 @@ def pool_guard(account, model, realm, tokens=0):
     return bool(result), "", ""
 
 
-def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
+def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
+                  allowed_uids=None):
     """构造 Trae 请求体并打开上游 SSE。返回 (resp, account, body_bytes)。
 
     usage_ctx：可选**出参** dict，回填推理档位审计信息（effort_requested =
@@ -7953,13 +8108,15 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
             if terminal is not None:
                 if isinstance(terminal, ProviderRisk):
                     _note_provider_risk(account, terminal, model)
+                elif isinstance(terminal, ProviderQuota):
+                    _note_provider_quota(account, terminal, model)
                 raise terminal
             if code in (401, 403) and not refreshed:
                 if trae_refresh_account(account, realm, force=True):
                     refreshed = True
                     continue
-            if code in TRAE_CLIENT_FAULT_CODES:
-                raise UpstreamStatus(code, detail or "invalid request")
+            if _is_trae_client_fault(code, detail):
+                raise UpstreamStatus(400, detail or "invalid request")
             if code in (401, 403, 429):
                 break
             if _is_transient_upstream(code, detail) \
@@ -8001,10 +8158,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
 
         last_code, last_detail = code, detail
         if code == 429:
-            # 4008 是免费额度用尽，不是账号/出口故障：不要冷却账号、不要换号，
+            # 4008 暂停账号上的当前模型，并结束本次请求。
             # 直接把 429 交给客户端（额度恢复后可立即继续用）。
             if "exceeded the quota" in detail.lower():
-                raise ProviderQuota()
+                quota = ProviderQuota()
+                _note_provider_quota(account, quota, model)
+                raise quota
             account.note_error("HTTP 429 (model throttled)", code=429,
                                model=model, cooldown=60)
             log("account %s throttled on '%s' (429), cooling 60s"
@@ -8059,6 +8218,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None):
                           wait=retry_after_seconds(model, realm))
     if last_code:
         raise UpstreamStatus(last_code, last_detail or "upstream failed")
+    quota_wait = _quota_wait_in_pool(realm, model, allowed_uids)
+    if quota_wait:
+        raise ProviderQuota(retry_after=quota_wait)
     throttled, wait = realm_model_throttled(realm, model)
     if throttled:
         raise RateLimited(None, "usage exceeds frequency limit", wait=wait)
@@ -9382,6 +9544,8 @@ class Handler(BaseHTTPRequestHandler):
     # Which configured API key the caller used, set by _key_ok(). Its bound
     # realm decides the upstream exit for this request alone.
     key_entry = None
+    _routing_realm = ""
+    _routing_uids = None
 
     def handle(self):
         try:
@@ -9473,7 +9637,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self._chunked = False
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, retry_after=60):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -9482,7 +9646,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
         if code == 429:
-            self.send_header("Retry-After", "60")
+            self.send_header("Retry-After", str(retry_after))
         realm_used = getattr(self, "realm_used", "") or ""
         if realm_used:
             # #26：本次**实际出口**（自动路由后可能与请求开始时不同）
@@ -9686,6 +9850,9 @@ class Handler(BaseHTTPRequestHandler):
         只做预检降级：已配置 fallback 且（模型需升级 / 当前区域额度耗尽）时
         在请求上游前改模型；未知 quota 的首次 4008 仍按正常 429 返回。
         """
+        # An explicit model routing rule keeps the request in its selected pool.
+        if getattr(self, "_routing_realm", "") or getattr(self, "_routing_uids", None) is not None:
+            return None
         cfg = trae_settings.auto_degrade(ACCOUNTS_DIR)
         if not cfg.get("enabled") or not cfg.get("fallback_model"):
             return None
@@ -9716,6 +9883,12 @@ class Handler(BaseHTTPRequestHandler):
         if quota_error:
             self._precheck_status = 429
             return quota_error
+        routing_realm = getattr(self, "_routing_realm", "")
+        if routing_realm:
+            bound = self._key_realm()
+            explicit = self._request_realm()
+            if any(value and trae_realm(value) != routing_realm for value in (bound, explicit)):
+                return trae_routing.realm_conflict(model, routing_realm)
         # A model ban applies to equivalent names, but the Key allowlist
         # continues to match only the client-supplied identifier.
         for name in (model, *aliases):
@@ -9746,7 +9919,7 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def _effective_realm(self, model):
-        """本请求实际出口区域：显式指定/Key 绑定优先，否则按模型归属自动换区。
+        """本请求实际出口区域：模型区域规则优先，区域冲突由预检拒绝。
 
         背景（自动换区 bug）：三个请求入口此前一律
         `_request_realm() or CURRENT_REALM`，未绑 Key 时恒为 cn；随后
@@ -9756,9 +9929,33 @@ class Handler(BaseHTTPRequestHandler):
           · 显式 ?realm= / X-Realm  → 硬约束（错配仍 400）
           · API Key 绑定区域        → 硬约束（错配仍 400）
         """
+        key = getattr(self, "key_entry", None) or {}
+        # Check region conflicts in _model_precheck so all API protocols return 400.
+        routing_key = {k: v for k, v in key.items() if k != "realm"}
+        accounts = getattr(POOL, "accounts", ())
+        decision = trae_routing.resolve(ACCOUNTS_DIR, accounts, model, key=routing_key)
+        self._routing_realm = decision["realm"]
+        self._routing_uids = (decision["allowed_uids"] if decision["matched"] or
+                              key.get("account_ids") or key.get("account_groups") else None)
+        if self._routing_realm:
+            return self._routing_realm
         explicit = self._request_realm()
         if explicit:
             return trae_realm(explicit)
+        automatic_realms = trae_routing.automatic_rule_realms(decision, model)
+        if automatic_realms:
+            allowed = decision["allowed_uids"]
+            ready_realms = [
+                realm for realm in automatic_realms
+                if any(account.realm == realm
+                       and (allowed is None or account.uid in allowed)
+                       and account.ready(model=model) and not POOL._saturated(account)
+                       and pool_guard(account, model, realm)[0]
+                       for account in accounts)
+            ]
+            if ready_realms:
+                self._routing_realm = random.choice(ready_realms)
+                return self._routing_realm
         if AUTO_REALM_ENABLED:
             auto = detect_model_realm(model)
             if auto:
@@ -9952,7 +10149,7 @@ class Handler(BaseHTTPRequestHandler):
                 if mid and mid not in seen_m:
                     seen_m.add(mid)
                     unique_m.append({"id": mid, "realm": realm_val})
-            return self._json(200, dict(config, ok=True,
+            return self._json(200, dict(trae_routing.panel_config(config, accounts), ok=True,
                                     models=unique_m,
                                     strategies=list(trae_routing.STRATEGIES),
                                     groups=trae_admin.groups_view(accounts),
@@ -10002,10 +10199,11 @@ class Handler(BaseHTTPRequestHandler):
             if key_id and key is None:
                 return self._error(404, "API Key not found", "invalid_request_error")
             try:
+                model = str(payload.get("model") or "auto")
                 result = trae_routing.preview(ACCOUNTS_DIR, list(POOL.accounts) if POOL else [],
-                    str(payload.get("model") or "auto"), key=key,
-                    realm=(payload.get("realm") or (key or {}).get("realm") or CURRENT_REALM),
-                    fallback_realm=CURRENT_REALM,
+                    model, key=key, realm=payload.get("realm") or None,
+                    fallback_realm=detect_model_realm(model) if AUTO_REALM_ENABLED else CURRENT_REALM,
+                    panel_refs=True,
                     config=({"rules": trae_routing.normalize_rules(payload["draft"].get("rules", [])),
                              "tiers": trae_routing.normalize_tiers(payload["draft"].get("tiers", [])),
                              "policy": trae_routing.normalize_policy(payload["draft"].get("policy")),
@@ -10096,13 +10294,41 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/pricing":
             return self._json(200, {"prices": trae_pricing.DEFAULT_PRICES, "overrides": {}})
         if path == "/usage/remaining":
-            return self._json(200, {"ok": True, "days_left": None, "daily_rate": 0, "active_accounts": len(POOL.accounts) if POOL else 0})
+            return self._json(200, usage_remaining())
         if path == "/accounts/activity":
-            limit = int((query.get("limit") or ["200"])[0]) if query.get("limit") else 200
-            rows = trae_activity.recent(USAGE_DIR, limit=limit)
-            return self._json(200, {"ok": True, "rows": rows, "count": len(rows)})
+            try:
+                limit = max(1, min(1000, int(query.get("limit", ["200"])[0])))
+            except ValueError:
+                limit = 200
+            events = trae_activity.recent(USAGE_DIR, limit=None)
+            rows = events[:limit]
+            return self._json(200, {
+                "ok": True, "rows": rows, "count": len(rows),
+                "summary": trae_activity.summarize(events)})
         if path == "/accounts/credits/grants":
-            return self._json(200, {"ok": True, "rows": [], "count": 0})
+            # 福利积分包（真实 Trae 结构：quota.credits_limit 减 usage.credits_amount）。
+            # 此前恒为空数组，看板只会提示「先去签到与福利中心刷新一次积分」。
+            import trae_tasks
+            rows = []
+            for account in (POOL.accounts if POOL else []):
+                for pack in trae_tasks.credit_packs(account):
+                    rows.append({
+                        "uid": str(getattr(account, "uid", "") or ""),
+                        "account": trae_tasks.account_display_name(account),
+                        "realm": str(getattr(account, "realm", "") or ""),
+                        "name": str(pack.get("name") or ""),
+                        "size": pack.get("total") or 0,
+                        "used": pack.get("used") or 0,
+                        "remain": pack.get("remain") or 0,
+                        "expires_at": int(pack.get("expires_at") or 0),
+                        "kind": str(pack.get("kind") or ""),
+                    })
+            rows.sort(key=lambda r: (r["expires_at"], r["account"]))  # 最先到期的在前
+            size = round(sum(float(r["size"]) for r in rows), 2)
+            remain = round(sum(float(r["remain"]) for r in rows), 2)
+            return self._json(200, {
+                "ok": True, "rows": rows, "count": len(rows),
+                "summary": {"count": len(rows), "size": size, "remain": remain}})
         if path == "/accounts/credits/usage":
             return self._json(200, {"ok": True, "total": 0.0, "peak": 0.0, "days": []})
         if path == "/update/plan":
@@ -10180,16 +10406,25 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._error(500, "update check failed: %s" % exc)
         if path == "/diag/vm":
-            # 本机虚拟化检测：runtime-info 桥已随账号域重构下线（账号契约由
-            # trae_accounts 提供）。这里保留路由，返回结构化「不可用」而不是
-            # 404/500，避免老看板轮询时报错刷屏。
+            # 本机虚拟化检测。官方风控桥（runtime-info.exe）没有随本仓库分发，
+            # 这里走 trae_fingerprint 的本机交叉校验（系统制造商/型号、CPU 型号、
+            # 来宾驱动），结论与证据一并返回。此前这个路由只回一个「不可用」的
+            # 空壳且不带 is_vm，看板把「没数据」渲染成了「物理机」。
+            # 检测本身失败时如实报 unavailable（is_vm=None），不默认任何结论。
             _q = parse_qs(urlparse(self.path).query)
-            return self._json(200, {
-                "available": False,
+            payload = {
                 "realm": trae_realm(_q.get("realm", [None])[0] or CURRENT_REALM),
-                "vm": None,
-                "note": "虚拟化检测随账号域重构下线；风控处置见 /accounts 与日志 tag=chat",
-            })
+                "bridge_available": False,
+            }
+            try:
+                status = trae_fingerprint.vm_status(bridge_available=False)
+                payload.update(status)
+                payload["available"] = True
+            except Exception as exc:                 # noqa: BLE001
+                payload.update({"available": False, "is_vm": None,
+                                "note": "虚拟化检测失败：%s" % exc})
+            payload["vm"] = payload.get("is_vm")
+            return self._json(200, payload)
         if path == "/health":
             rep = current_account()
             info = {
@@ -10318,6 +10553,25 @@ class Handler(BaseHTTPRequestHandler):
             req_realm = query.get("realm", [None])[0] \
                 or self.headers.get("X-Realm") or CURRENT_REALM
             return self._json(200, recent_usage(limit, realm=req_realm, page=page))
+        if path in ("/api/status", "/api/status/"):
+            # New API channel billing calls this public endpoint after
+            # /api/usage/token/ to convert quota units. Trae credits use one
+            # unit per credit, so expose the fixed conversion here.
+            return self._json(200, {
+                "success": True,
+                "message": "ok",
+                "data": {
+                    "version": VERSION,
+                    "quota_per_unit": 1,
+                },
+            })
+        if path in ("/api/usage/token", "/api/usage/token/"):
+            # New API channel billing 兼容别名：默认只读本地积分汇总；快照
+            # 超过 1 小时才放行一次 /accounts/credits 逐号强刷。
+            if not self._authorized():
+                return
+            return self._json(200, token_usage_summary(
+                refresh=not token_usage_fresh()))
         if path == "/credits/summary":
             # issue #21：只读积分汇总。**刻意不放进 _is_panel_route** ——
             # 同宿主机轮询方用 API key 即可拉取；实现内绝不触发上游查询
@@ -11163,8 +11417,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": False, "msg": "未找到可用账号（账号已禁用或缺少凭证）"})
             res = trae_tasks.run_batch_pro_claim(targets)
             trae_tasks.invalidate_panel_cache()   # 写操作后失效面板短缓存
+            # ok 如实透传：此前写死 True，刷新全失败时看板也弹绿色的「成功」
             return self._json(200, {
-                "ok": True,
+                "ok": bool(res.get("ok")),
                 "results": res["results"],
                 "msg": res["msg"],
                 "logs": res["logs"],
@@ -11517,7 +11772,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, problem, "invalid_request_error")
         model_hint = payload.get("model") or "auto"
         # 自动换区：未显式指定且未绑 Key 时，按模型归属决定出口
-        req_realm = self._effective_realm(model_hint)
+        try:
+            req_realm = self._effective_realm(model_hint)
+        except ValueError as error:
+            return self._error(503, str(error), "server_error")
         model_key = trae_catalog.resolve_upstream_key(model_hint, realm=req_realm)
         # 传 supported 档位表，否则 effort_from_anthropic 会静默丢弃思考档位。
         meta = catalog_meta_for(model_key, req_realm)
@@ -11555,13 +11813,15 @@ class Handler(BaseHTTPRequestHandler):
                                    else "invalid_request_error")
             upstream, account, _ = open_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                usage_ctx=usage_ctx)
+                usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
             holder["account"] = account
         except TerminalProviderError as exc:
             return self._terminal_provider_error(exc, model, t_start)
+        except UpstreamStatus as exc:
+            return self._upstream_status_error(exc, model, t_start)
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))
@@ -11645,13 +11905,14 @@ class Handler(BaseHTTPRequestHandler):
                              fp=fp, account=account.uid,
                              effort=usage_ctx.get("effort"),
                              effort_requested=usage_ctx.get("effort_requested"),
+                             solo_timing=usage_ctx.get("solo_timing"),
                              key_id=self._key_id_for_usage(),
                              realm_reason=usage_ctx.get("realm_reason", ""))
                 return
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, allowed_uids=self._routing_uids)
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -11709,13 +11970,15 @@ class Handler(BaseHTTPRequestHandler):
                                    else "invalid_request_error")
             upstream, account, _ = open_upstream(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                usage_ctx=usage_ctx)
+                usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
             holder["account"] = account
         except TerminalProviderError as exc:
             return self._terminal_provider_error(exc, model, t_start)
+        except UpstreamStatus as exc:
+            return self._upstream_status_error(exc, model, t_start)
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))
@@ -11812,7 +12075,7 @@ class Handler(BaseHTTPRequestHandler):
                                     cur2, account, _ = open_upstream(
                                         chat_req, session_key=session_key,
                                         target_realm=req_realm,
-                                        usage_ctx=usage_ctx)
+                                        usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
                                 except TerminalProviderError as terminal:
                                     pump_exc = terminal
                                     break
@@ -11861,13 +12124,14 @@ class Handler(BaseHTTPRequestHandler):
                              fp=fp, account=account.uid,
                              effort=usage_ctx.get("effort"),
                              effort_requested=usage_ctx.get("effort_requested"),
+                             solo_timing=usage_ctx.get("solo_timing"),
                              key_id=self._key_id_for_usage(),
                              realm_reason=usage_ctx.get("realm_reason", ""))
                 return
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, allowed_uids=self._routing_uids)
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -12077,7 +12341,17 @@ class Handler(BaseHTTPRequestHandler):
             payload = self._payload_or_error()
             if payload is None:
                 return
+            try:
+                self._effective_realm(payload.get("model") or "deepseek-v4.1-flash")
+            except ValueError as error:
+                return self._error(503, str(error), "server_error")
+            if self._routing_realm == "intl":
+                return self._error(400, "该模型的路由规则指定国际版账号，请使用 /v1/chat/completions。",
+                                   "invalid_request_error")
             if os.environ.get("TRAE_AGENT_UI_FALLBACK") == "1":
+                if self._routing_uids is not None:
+                    return self._error(400, "该模型有账号范围限制，请使用 /v1/chat/completions。",
+                                       "invalid_request_error")
                 return self._handle_agent_ui(payload)
             return self._handle_agent_solo(payload)
         if not is_account_route and path not in (
@@ -12135,8 +12409,6 @@ class Handler(BaseHTTPRequestHandler):
             % (model, effort, want_stream,
                len(payload.get("messages") or [])))
         try:
-            # 自动换区：未显式指定且未绑 Key 时，按模型归属决定出口
-            req_realm = self._effective_realm(model)
             usage_ctx = {}          # P1-3：推理档位审计出参（下传给 open_upstream）
             deg = self._prepare_degrade(model, req_realm)
             if deg:
@@ -12152,12 +12424,14 @@ class Handler(BaseHTTPRequestHandler):
                                    else "invalid_request_error")
             upstream, account, _ = open_upstream(payload, session_key=session_key,
                                                  target_realm=req_realm,
-                                                 usage_ctx=usage_ctx)
+                                                 usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
         except TerminalProviderError as exc:
             return self._terminal_provider_error(exc, model, t_start)
+        except UpstreamStatus as exc:
+            return self._upstream_status_error(exc, model, t_start)
         except QuotaBlocked as exc:
             record_error(model, 429, exc.message[:200],
                          elapsed_ms=int((time.time() - t_start) * 1000))
@@ -12244,7 +12518,7 @@ class Handler(BaseHTTPRequestHandler):
                                     cur2, account, _ = open_upstream(
                                         payload, session_key=session_key,
                                         target_realm=req_realm,
-                                        usage_ctx=usage_ctx)
+                                        usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
                                 except TerminalProviderError as terminal:
                                     pump_exc = terminal
                                     break
@@ -12299,13 +12573,14 @@ class Handler(BaseHTTPRequestHandler):
                              fp=fp, account=account.uid,
                              effort=usage_ctx.get("effort"),
                              effort_requested=usage_ctx.get("effort_requested"),
+                             solo_timing=usage_ctx.get("solo_timing"),
                              key_id=self._key_id_for_usage(),
                              realm_reason=usage_ctx.get("realm_reason", ""))
                 return
             try:
                 result, account = aggregate_with_envelope_retry(
                     upstream, payload, session_key, req_realm, model,
-                    holder, account)
+                    holder, account, allowed_uids=self._routing_uids)
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:

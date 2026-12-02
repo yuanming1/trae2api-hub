@@ -80,7 +80,8 @@ class MemoryHandler(P.Handler):
     def _model_precheck(self, *args):
         return None
 
-    def _json(self, status, obj):
+    def _json(self, status, obj, retry_after=60):
+        self.retry_after = retry_after
         self.status, self.result = status, obj
 
     def _sse_begin(self):
@@ -267,6 +268,17 @@ class ProviderRiskTests(unittest.TestCase):
                         if not raw:
                             self.assertTrue(response.closed)
 
+    def test_unknown_model_sse_preserves_account_and_affinity(self):
+        self.transport.side_effect = [io.BytesIO(event("error", code=4023, message="unknown model"))]
+        handler = self.request(PATHS[0], False)
+        self.assertEqual(handler.status, 400)
+        self.assertIn("4023", str(handler.result))
+        self.assertEqual(self.first.cooldown_until, 0)
+        self.assertEqual(self.first.fails, 0)
+        self.assertTrue(self.first.ready())
+        self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+        self.transport.assert_called_once()
+
     def test_nested_sse_error_and_ordinary_output_with_id(self):
         response = io.BytesIO(event("metadata", session_id="fixture-4019")
                               + event("output", response="record 4015", code=4019)
@@ -327,7 +339,7 @@ class ProviderRiskTests(unittest.TestCase):
                     self.transport.assert_called_once()
                     self.assert_first_only(4015)
 
-    def test_quota_4008_mapping_and_account_state_are_unchanged(self):
+    def test_quota_4008_cools_the_account_for_this_model(self):
         self.transport.side_effect = [http_error(429, {"code": 4008,
                                                       "message": "exceeded the quota"})]
         with self.assertRaises(P.UpstreamStatus) as raw:
@@ -335,6 +347,10 @@ class ProviderRiskTests(unittest.TestCase):
         self.assertEqual(raw.exception.status, 429)
         self.assertNotIsInstance(raw.exception, P.ProviderRisk)
         self.transport.assert_called_once()
+        self.assertFalse(self.first.ready(MODEL))
+        self.assertTrue(self.first.ready("other-model"))
+        self.assertFalse(self.first.ready(MODEL, now=self.now + 7199))
+        self.assertTrue(self.first.ready(MODEL, now=self.now + 7200))
 
         with self.assertRaises(P.UpstreamStatus) as sse:
             list(P.iter_inner_sse(io.BytesIO(event("error", code=4008))))
@@ -347,6 +363,20 @@ class ProviderRiskTests(unittest.TestCase):
         self.assertEqual(self.second.to_dict(), self.second_before)
         self.refresh.assert_not_called()
         self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+
+    def test_next_request_skips_quota_cooling_account(self):
+        quota = {"code": 4008, "message": "exceeded the quota"}
+        self.transport.side_effect = [http_error(429, quota), http_error(429, quota)]
+        for expected in (self.first, self.second):
+            with self.assertRaises(P.ProviderQuota) as failure:
+                self.open()
+            self.assertIs(failure.exception.account, expected)
+        with patch.object(P.trae_accounts, "_now", return_value=self.now + 60):
+            with self.assertRaises(P.ProviderQuota) as blocked:
+                self.open()
+        self.assertEqual(blocked.exception.retry_after, 7140)
+        self.assertEqual(self.pool.picked, [self.first.uid, self.second.uid])
+        self.assertEqual(self.transport.call_count, 2)
 
     def test_upstream_quota_4008_is_terminal_in_all_response_modes(self):
         for path in PATHS:
@@ -369,12 +399,15 @@ class ProviderRiskTests(unittest.TestCase):
                         first_expected = dict(self.first_before, last_ok_at=self.now) if not raw else self.first_before
                         self.assertEqual(self.first.to_dict(), first_expected)
                         self.assertEqual(self.second.to_dict(), self.second_before)
+                        self.assertTrue(self.first.quota_cooling(MODEL))
+                        self.assertFalse(self.second.quota_cooling(MODEL))
                         self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
                         P.record_usage.assert_not_called()
 
     def assert_quota_terminal(self, handler, path, sse):
         if not sse:
             self.assertEqual(handler.status, 429)
+            self.assertEqual(handler.retry_after, 7200)
             self.assertEqual(handler.result["error"]["type"], "quota_exceeded")
             self.assertEqual(handler.result["error"]["code"], 4008)
             message = handler.result["error"]["message"]
