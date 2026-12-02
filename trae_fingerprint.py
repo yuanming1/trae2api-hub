@@ -75,18 +75,36 @@ VM_BRANDS_CN = {
     "bhyve": "bhyve",
 }
 
-# 常见虚拟机/半虚拟化驱动（存在任一即强烈提示运行在虚拟机内）
-_VM_DRIVER_FILES = (
-    "vmbus.sys",          # Hyper-V
-    "vmci.sys",           # VMware
-    "vmhgfs.sys",         # VMware 共享目录
-    "vboxguest.sys",      # VirtualBox
-    "vboxmouse.sys",      # VirtualBox
-    "vmmouse.sys",        # VMware
-    "virtio_balloon.sys", # KVM/QEMU
-    "viostor.sys",        # KVM/QEMU 存储
-    "xenevtchn.sys",      # Xen
+# 只有**来宾系统**里才会装的驱动：出现任一即可判定在虚拟机里（驱动名 -> 平台）
+_VM_GUEST_DRIVERS = (
+    ("vmci.sys", "VMware"),            # VMware Tools
+    ("vmhgfs.sys", "VMware"),          # VMware 共享目录
+    ("vmmouse.sys", "VMware"),         # VMware 鼠标驱动
+    ("vboxguest.sys", "VirtualBox"),   # Guest Additions
+    ("vboxmouse.sys", "VirtualBox"),
+    ("virtio_balloon.sys", "KVM"),     # KVM/QEMU
+    ("viostor.sys", "KVM"),            # KVM/QEMU 存储
+    ("xenevtchn.sys", "Xen"),
 )
+
+# vmbus.sys 故意不列进来：它是 Hyper-V 的总线驱动，物理机只要开了 Hyper-V / VBS
+# （内核隔离、WSL2、Docker Desktop）就同样存在。单凭它判虚拟机是误报 —— 一台
+# 技嘉 B760M + i5-13600KF 的台式机就被旧逻辑判成了「Hyper-V 虚拟机」。真正的
+# Hyper-V 来宾会由系统型号里的「Virtual Machine」命中。
+
+# 系统制造商/型号里的虚拟化 / 云主机标记（大小写不敏感）
+_VM_IDENTITY_TOKENS = (
+    "VMware", "VirtualBox", "Virtual Machine", "KVM", "QEMU", "Xen",
+    "Parallels", "Hyper-V", "HVM domU", "Bochs", "bhyve", "OpenStack",
+    "Virtual Platform", "Amazon EC2", "Google", "DigitalOcean",
+)
+
+# CPU 型号字符串里的虚拟化标记
+_VM_CPU_TOKENS = ("Virtual CPU", "VirtualBox", "VMware", "QEMU", "KVM",
+                  "Virtual Machine")
+
+# 云主机常见的至强/EPYC 型号：裸金属服务器也会用，只写进证据，不参与判定
+_CLOUD_CPU_TOKENS = ("Xeon Platinum", "Xeon Gold", "EPYC")
 
 
 def vm_brand_cn(brand: str) -> str:
@@ -116,66 +134,127 @@ def _vm_level_cn(score):
     return "无"
 
 
+def _match_token(text, tokens):
+    """text 里出现的第一个标记（大小写不敏感）；没有返回 ''。
+
+    先抹掉型号字符串里的商标符号：真实 CPU 名是「Intel(R) Xeon(R) Platinum」，
+    不抹的话 'Xeon Platinum' 永远匹配不上。
+    """
+    low = str(text or "").lower().replace("(r)", " ").replace("(tm)", " ")
+    low = " ".join(low.split())
+    for token in tokens:
+        if token.lower() in low:
+            return token
+    return ""
+
+
+def _win_system_identity():
+    """(系统制造商, 系统型号)：注册表 BIOS 项；读不到返回 ('', '')。"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\BIOS") as k:
+            maker = str(winreg.QueryValueEx(k, "SystemManufacturer")[0] or "")
+            model = str(winreg.QueryValueEx(k, "SystemProductName")[0] or "")
+        return maker.strip(), model.strip()
+    except Exception:
+        return "", ""
+
+
+def _linux_dmi_identity():
+    """DMI 厂商/型号字符串列表（/sys/class/dmi/id）；容器里可能读不到，返回 []。"""
+    base = "/sys/class/dmi/id"
+    out = []
+    for name in ("sys_vendor", "product_name", "product_version",
+                 "board_vendor", "bios_vendor"):
+        try:
+            with open(os.path.join(base, name), encoding="utf-8",
+                      errors="replace") as fh:
+                value = fh.read().strip()
+        except Exception:
+            value = ""
+        if value:
+            out.append(value)
+    return out
+
+
 def _local_vm_evidence():
-    """本机交叉校验：返回 (evidence 列表, 品牌提示 或 '')。全部中文描述。"""
+    """本机交叉校验：返回 (evidence 列表, 平台提示 或 '')。全部中文描述。
+
+    平台提示只由**强信号**给出（来宾驱动、系统型号、CPU 型号、hypervisor 标志）；
+    VMBus、云主机常见的至强型号这类两可的信号只写进证据，不参与判定。
+    """
     evidence, hint = [], ""
-    # 1) CPU 型号字符串（注册表 / /proc/cpuinfo）
+
+    def note(text, platform=""):
+        nonlocal hint
+        evidence.append(text)
+        hint = hint or platform
+
     cpu = ""
+    # 1) 系统制造商/型号（Windows 注册表 / Linux DMI）
     if os.name == "nt":
+        maker, model = _win_system_identity()
+        if maker or model:
+            identity = maker + " " + model
+            token = _match_token(identity, _VM_IDENTITY_TOKENS)
+            # Hyper-V 来宾的型号就叫「Virtual Machine」，报平台名比「通用」有用
+            if token == "Virtual Machine" and "microsoft" in identity.lower():
+                token = "Hyper-V"
+            note("系统制造商/型号：%s %s" % (maker, model), token)
         try:
             import winreg
             with winreg.OpenKey(
                     winreg.HKEY_LOCAL_MACHINE,
                     r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
                 cpu = str(winreg.QueryValueEx(k, "ProcessorNameString")[0])
-            with winreg.OpenKey(
-                    winreg.HKEY_LOCAL_MACHINE,
-                    r"HARDWARE\DESCRIPTION\System\BIOS") as k:
-                maker = str(winreg.QueryValueEx(k, "SystemManufacturer")[0])
-                model = str(winreg.QueryValueEx(k, "SystemProductName")[0])
-            if maker or model:
-                evidence.append("系统制造商/型号：%s %s" % (maker, model))
-                for token in ("VMware", "VirtualBox", "Virtual Machine",
-                              "KVM", "QEMU", "Xen", "Parallels", "Hyper-V"):
-                    if token.lower() in (maker + " " + model).lower():
-                        hint = hint or token
-                        break
         except Exception:
-            pass
+            cpu = ""
     else:
+        dmi = _linux_dmi_identity()
+        if dmi:
+            note("系统厂商/型号：%s" % " / ".join(dmi[:3]),
+                 _match_token(" ".join(dmi), _VM_IDENTITY_TOKENS))
+        cpuinfo = ""
         try:
             with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
-            for line in text.splitlines():
+                cpuinfo = fh.read()
+            for line in cpuinfo.splitlines():
                 if line.lower().startswith("model name"):
                     cpu = line.split(":", 1)[1].strip()
                     break
-            if "hypervisor" in text.lower():
-                evidence.append("CPU 标志含 hypervisor（运行在虚拟机监控程序之上）")
         except Exception:
-            pass
-    if cpu:
-        evidence.append("处理器型号：%s" % cpu)
-        for token in ("Virtual CPU", "VirtualBox", "VMware", "QEMU",
-                      "KVM", "Xeon Platinum 8", "Virtual Machine"):
-            if token.lower() in cpu.lower():
-                hint = hint or token
-                break
-    # 2) 常见虚拟化驱动文件
+            cpuinfo = ""
+        # 来宾内核带 hypervisor 标志；容器里看到的是宿主机的，宿主机是 VM 也算 VM
+        if "hypervisor" in cpuinfo.lower():
+            note("CPU 标志含 hypervisor（运行在虚拟机监控程序之上）",
+                 "Virtual Machine")
+        if os.path.exists("/proc/xen"):
+            note("检测到 /proc/xen（Xen 来宾）", "Xen")
+
+    # 2) CPU 型号字符串
+    if cpu and cpu.strip():
+        evidence.insert(0, "处理器型号：%s" % cpu.strip())
+        cpu_hint = _match_token(cpu, _VM_CPU_TOKENS)
+        if cpu_hint:
+            hint = hint or cpu_hint
+        elif not hint and _match_token(cpu, _CLOUD_CPU_TOKENS):
+            evidence.append("处理器为云主机常见型号（裸金属服务器也会使用，"
+                            "不作为虚拟机依据）")
+
+    # 3) 来宾系统驱动（Windows）
     if os.name == "nt":
         drv = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows",
                            "System32", "drivers")
-        found = [f for f in _VM_DRIVER_FILES
-                 if os.path.isfile(os.path.join(drv, f))]
+        found = [(name, platform) for name, platform in _VM_GUEST_DRIVERS
+                 if os.path.isfile(os.path.join(drv, name))]
         if found:
-            evidence.append("检测到虚拟化驱动：%s" % ", ".join(sorted(found)))
-            if not hint:
-                low = " ".join(found).lower()
-                hint = ("Hyper-V" if "vmbus" in low else
-                        "VMware" if "vmci" in low or "vmhgfs" in low or "vmmouse" in low else
-                        "VirtualBox" if "vbox" in low else
-                        "KVM/QEMU" if "virtio" in low or "viostor" in low else
-                        "Xen" if "xen" in low else "")
+            note("检测到来宾系统驱动：%s"
+                 % ", ".join(sorted(name for name, _ in found)),
+                 found[0][1])
+        elif os.path.isfile(os.path.join(drv, "vmbus.sys")):
+            evidence.append("检测到 VMBus（Hyper-V/VBS/WSL2 开启后物理机也会有，"
+                            "不作为虚拟机依据）")
     return evidence, hint
 
 
@@ -187,7 +266,7 @@ def vm_status(bridge_vm_info=None, bridge_available=None):
 
     返回：
       {is_vm, level(高/中/低/无/未知), score, brand, brand_cn,
-       vm_type_code, source(runtime-info/local/none), evidence[], summary}
+       vm_type_code, source(runtime-info/local), evidence[], summary}
     """
     evidence, hint = _local_vm_evidence()
     info = bridge_vm_info if isinstance(bridge_vm_info, dict) else {}
@@ -195,10 +274,9 @@ def vm_status(bridge_vm_info=None, bridge_available=None):
     score = info.get("percentage")
     brand = str(info.get("brand") or "") or hint
     if is_vm is None:
-        # 桥不可用/无结果：退化为本机交叉校验结论
-        is_vm = bool(hint) or any("虚拟化驱动" in e or "hypervisor" in e
-                                 for e in evidence)
-        source = "local" if (evidence or bridge_available is None) else "runtime-info"
+        # 桥没有给出结论（本仓库没有随附 runtime-info）：只认本机交叉校验的强信号
+        is_vm = bool(hint)
+        source = "local"
     else:
         source = "runtime-info"
     if info:
@@ -207,14 +285,16 @@ def vm_status(bridge_vm_info=None, bridge_available=None):
                            score if score is not None else "-",
                            info.get("vmTypeCode") if info.get("vmTypeCode") is not None else "-"))
     brand_cn = vm_brand_cn(brand)
-    if is_vm and brand_cn:
+    if is_vm and brand_cn and source == "runtime-info":
         summary = "本机运行在虚拟机中（%s，风控评分 %s/100）" % (brand_cn, score if score is not None else "-")
+    elif is_vm and brand_cn:
+        summary = "本机运行在虚拟机中（%s）" % brand_cn
     elif is_vm:
         summary = "本机疑似运行在虚拟机中（未识别虚拟化平台）"
     else:
         summary = "未检测到虚拟化运行环境（物理机）"
     if source == "local":
-        summary += "；官方风控桥不可用，以上为本机交叉校验结果"
+        summary += "；以上为本机交叉校验结果"
     return {
         "is_vm": bool(is_vm),
         "level": _vm_level_cn(score) if is_vm else "无",

@@ -1225,8 +1225,11 @@ def ensure_token(account, skew=120, persist=None):
 # 通用 JSON 请求
 # ---------------------------------------------------------------------------
 def request_json(account, realm=None, path="", body=None, base="core",
-                 timeout=60, method="POST"):
-    """带鉴权头的 JSON 请求；连不上时按区域备选主机重试。"""
+                 timeout=60, method="POST", headers_extra=None):
+    """带鉴权头的 JSON 请求；连不上时按区域备选主机重试。
+
+    headers_extra：覆盖鉴权头（键大小写不敏感；value=None 表示删除该头）。
+    """
     account = _as_mapping(account)
     realm = normalize_realm(realm or realm_of(account))
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1237,6 +1240,12 @@ def request_json(account, realm=None, path="", body=None, base="core",
     for host in hosts:
         url = host + path
         headers = auth_headers(account, realm)
+        if headers_extra:
+            for key, value in dict(headers_extra).items():
+                for existing in [k for k in headers if k.lower() == str(key).lower()]:
+                    headers.pop(existing, None)
+                if value is not None:
+                    headers[str(key)] = str(value)
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with _open(req, timeout, proxy=proxy) as resp:
@@ -1348,14 +1357,30 @@ def checkin_status(account, realm=None, timeout=30):
     return data
 
 
+def _checkin_fallback_device_headers(account):
+    """备选设备身份（指纹派生）——签到 claim 静默不生效时换它重试一次。
+
+    实测（2026-11-23）：OAuth 导入账号的 device_id 发起 claim 上游回
+    code 0 但状态始终 checked_in=false；改发指纹派生设备头后同一天立即可
+    签到成功。claim 幂等，双设备各试一次不会重复到账。
+    """
+    uid = str(account.get("uid") or account.get("userId") or "")
+    return {
+        "X-Device-Id": trae_fingerprint.trae_device_id(uid),
+        "X-Machine-Id": trae_fingerprint.trae_machine_id(uid),
+    }
+
+
 def claim_checkin(account, realm=None, timeout=30):
     """领取每日签到；返回统一结构：
 
       {"ok": bool, "checked_in": bool, "already": bool,
        "credits": int, "earned_credit": int, "message": str, "raw": {...}}
 
-    幂等：已签到直接返回 already=True，不重复领取；领取后再查一次状态，
-    用 credits 差额计算真实到账，绝不把「接口 200」当成「已到账」。
+    幂等：已签到直接返回 already=True，不重复领取；领取后轮询状态直到
+    checked_in 翻转（上游结算有秒级延迟，立即读会被误判成「未生效」——
+    2026-11-23 早间两次巡检因此失败）；轮询后仍未生效再用备选设备身份
+    重试一次。用 credits 差额计算真实到账，绝不把「接口 200」当「已到账」。
     """
     account = _as_mapping(account)
     realm = normalize_realm(realm or realm_of(account))
@@ -1367,9 +1392,28 @@ def claim_checkin(account, realm=None, timeout=30):
                 "message": "今日已签到（积分 %s）" % int(before.get("credits") or 0),
                 "raw": before}
     body = {"req_source": _checkin_req_source(realm)}
-    raw = request_json(account, realm, PATH_CHECKIN_CLAIM, body, base="ug",
-                       timeout=timeout)
-    after = checkin_status(account, realm, timeout=timeout)
+
+    def _claim(headers_extra):
+        return request_json(account, realm, PATH_CHECKIN_CLAIM, body,
+                            base="ug", timeout=timeout,
+                            headers_extra=headers_extra)
+
+    def _settled_status():
+        # 首次立即读，之后每 3 秒再读，最多约 12 秒（上游结算延迟窗口）
+        status = checkin_status(account, realm, timeout=timeout)
+        for _ in range(4):
+            if status.get("checked_in"):
+                break
+            time.sleep(3)
+            status = checkin_status(account, realm, timeout=timeout)
+        return status
+
+    raw = _claim(None)
+    after = _settled_status()
+    if not after.get("checked_in"):
+        # 设备身份兜底：OAuth 设备头可能被上游静默忽略，换指纹派生身份
+        raw = _claim(_checkin_fallback_device_headers(account))
+        after = _settled_status()
     before_credits = int(before.get("credits") or 0)
     after_credits = int(after.get("credits") or 0)
     earned = max(0, after_credits - before_credits)

@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
+const { test } = require('node:test');
 
 const htmlPath = path.join(__dirname, 'dashboard.html');
 const html = fs.readFileSync(htmlPath, 'utf8');
@@ -43,6 +44,51 @@ function loadContracts() {
     'contextKeyOf, contextLabelEquals, resolveContextSelection, contextBudgetNote };'
   )();
 }
+
+test('用量洞察显示签到百分比并选出最快耗尽账号', async () => {
+  const elements = new Map(['insightCards', 'insDays', 'insAct', 'insActBar']
+    .map(id => [id, { style: {} }]));
+  const response = new Map();
+  const source = extract('function _usd(v)', 'function _stagger(i)')
+    + extract('function _formatDaysLeft(days)', 'function renderRemaining()');
+  const loadInsights = new Function('document', 'getJSON', 'requestAnimationFrame', `
+    const INSIGHT_ICONS = {};
+    let INSIGHT_GRANTS, INSIGHT_REMAIN, INSIGHT_ACTIVITY, INSIGHT_SIG;
+    let INSIGHT_ANIMATE = false;
+    const fmt = value => String(value || 0);
+    const esc = String;
+    const renderCreditsComposition = () => {};
+    const renderGrants = () => {};
+    const renderRemaining = () => {};
+    const renderActivity = () => {};
+    ${source}
+    return loadInsights;
+  `)({ getElementById: id => elements.get(id) }, async url => response.get(url), fn => fn());
+
+  response.set('/accounts/activity?limit=100', { summary: { ok: 5, failed: 0 } });
+  response.set('/usage/remaining', { rows: [
+    { account: '无样本', days_left: null },
+    { account: '账号甲', days_left: 4 },
+    { account: '账号乙', days_left: 1.25 },
+  ] });
+  await loadInsights(false);
+  assert.strictEqual(elements.get('insAct').textContent, '100%');
+  assert.strictEqual(elements.get('insActBar').style.width, '100%');
+  assert.strictEqual(elements.get('insDays').textContent, '1.3 天');
+  assert.ok(elements.get('insightCards').innerHTML.includes('账号乙'));
+
+  response.set('/accounts/activity?limit=100', { summary: { ok: 2, failed: 1 } });
+  await loadInsights(false);
+  assert.strictEqual(elements.get('insAct').textContent, '66.7%');
+  response.set('/accounts/activity?limit=100', { summary: { ok: 0, failed: 1 } });
+  await loadInsights(false);
+  assert.strictEqual(elements.get('insAct').textContent, '0%');
+  response.delete('/accounts/activity?limit=100');
+  response.delete('/usage/remaining');
+  await loadInsights(false);
+  assert.strictEqual(elements.get('insAct').textContent, '—');
+  assert.strictEqual(elements.get('insDays').textContent, '—');
+});
 
 let contracts = null;
 check('抽取导入/上下文契约纯函数', () => {
@@ -251,6 +297,120 @@ check('关键模态框 id 唯一', () => {
     const count = (html.match(new RegExp('id="' + id + '"', 'g')) || []).length;
     assert.strictEqual(count, 1, id + ' should appear exactly once, got ' + count);
   });
+});
+
+test('编辑分组和单账号刷新使用同尾号账号各自的操作标识', async () => {
+  const rowSource = extract('function accountRow(a){', '// issue #69：账号备注');
+  const row = new Function('esc', 'USAGE_BY_ACCOUNT', 'teamBadge', 'checkinBadge',
+    'accountGuardBadge', 'creditsDeltaChip', 'fmt', rowSource + '\nreturn accountRow;'
+  )(s => String(s ?? ''), {}, () => '', () => '', () => '', () => '', n => n ?? 0);
+  const first = { uid: '…8560', uidHash: '0123456789abcdef', group: '', enabled: true };
+  const second = { ...first, uidHash: 'fedcba9876543210', group: '原分组' };
+  const markup = row(second);
+  assert.match(markup, /data-uid="fedcba9876543210" onclick="adminEditGroup\(this\.dataset\.uid\)">编辑组/);
+  assert.match(markup, /data-uid="fedcba9876543210" onclick="refreshOne\(this\.dataset\.uid, this\)">刷新凭证/);
+  assert.match(html, /adminGroupAction\('refresh',this\)">刷新组凭证/);
+
+  const requests = [];
+  const messages = [];
+  const dialog = {
+    dataset: {}, open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; }
+  };
+  const fields = { disabled: false };
+  const input = { value: '' };
+  const error = {};
+  const elements = {
+    accountGroupDialog: dialog, accountGroupName: input, accountGroupTarget: {}, accountGroupError: error
+  };
+  const responses = [
+    new Error('invalid account group'), { ok: true }, { ok: true },
+    { results: [{ ok: { skipped: true, reason: 'token 未进入刷新窗口' } }] }
+  ];
+  const { adminEditGroup, adminSaveGroup, refreshOne } = new Function(
+    'window', 'document', 'postJSON', 'loadAccounts', 'toast',
+    extract('function adminEditGroup(uid){', 'async function adminGroupAction(') +
+    extract('async function refreshOne(uid, btn){', 'async function testAccount(') +
+    '\nreturn { adminEditGroup, adminSaveGroup, refreshOne };'
+  )({ ACCOUNTS: [first, second] }, { getElementById: id => elements[id] },
+    async (url, body) => {
+      requests.push([url, body]);
+      const response = responses.shift();
+      if (response instanceof Error) throw response;
+      return response;
+    },
+    async () => {}, (text, kind) => messages.push([text, kind]));
+
+  adminEditGroup(second.uidHash);
+  assert.equal(dialog.open, true);
+  assert.equal(input.value, '原分组');
+  input.value = ' 新分组 ';
+  const event = { preventDefault() {}, currentTarget: { querySelector: () => fields } };
+  await adminSaveGroup(event);
+  assert.equal(dialog.open, true);
+  assert.match(error.textContent, /invalid account group/);
+  assert.equal(fields.disabled, false);
+  await adminSaveGroup(event);
+  assert.equal(dialog.open, false);
+  assert.equal(error.textContent, '');
+
+  adminEditGroup(second.uidHash);
+  input.value = ' ';
+  await adminSaveGroup(event);
+  await refreshOne(second.uidHash, {});
+  await refreshOne('', {});
+  assert.deepEqual(requests, [
+    ['/admin/accounts/group', { uids: [second.uidHash], group: '新分组' }],
+    ['/admin/accounts/group', { uids: [second.uidHash], group: '新分组' }],
+    ['/admin/accounts/group', { uids: [second.uidHash], group: '' }],
+    ['/accounts/refresh', { uid: second.uidHash }]
+  ]);
+  assert.ok(messages.some(([message, kind]) => message === 'token 未进入刷新窗口' && kind === 'warn'));
+});
+
+test('额度构成按北京时间汇总最近到期日的剩余积分', () => {
+  const expiry = '2026-11-30';
+  const ts = Date.parse(expiry + 'T00:00:00+08:00') / 1000;
+  const previousDay = ts - 86400;
+  const now = previousDay + 3600;
+  const nodes = { creditCompWrap: {}, grantsWrap: {} };
+  const grants = [
+    { uid: 'a', realm: 'cn', name: '已到期', expires_at: previousDay, remain: 100 },
+    { uid: 'a', realm: 'cn', name: '已用完', expires_at: now + 60, remain: 0 },
+    { uid: 'a', realm: 'cn', name: '同日稍晚', expires_at: ts + 3600, remain: 0.29 },
+    { uid: 'a', realm: 'cn', name: '签到奖励', expires_at: ts, size: 100, remain: 42, used: 58 },
+    { uid: 'a', realm: 'cn', name: '次日到期', expires_at: ts + 86400, remain: 200 },
+    { uid: 'b', realm: 'cn', name: '另一个账号', expires_at: ts + 7200, remain: 246.5 },
+    { uid: 'c', realm: 'cn', name: '另一日到期', expires_at: ts + 86400, remain: 50 },
+    { uid: 'a', realm: 'intl', name: '海外额度', expires_at: now + 120, remain: 30 },
+  ];
+  const { renderCreditsComposition, renderGrants } = new Function(
+    'document', 'esc', 'fmt', 'INSIGHT_GRANTS', '_stagger', 'Date',
+    extract('var CREDITS_COMP_SIG', 'async function probeCredits(') +
+    extract('function renderGrants(){', 'function renderRemaining(){') +
+    '\nreturn { renderCreditsComposition, renderGrants };'
+  )({ getElementById: id => nodes[id] }, String, String, grants, () => '',
+    class extends Date { static now() { return now * 1000; } });
+  const credits = { accounts: [
+    { uid: 'a', realm: 'cn', credits_remain: 242.29 },
+    { uid: 'b', realm: 'cn', credits_remain: 246.5 },
+    { uid: 'c', realm: 'cn', credits_remain: 50 },
+    { uid: 'd', realm: 'cn', credits_remain: 0 },
+  ] };
+  renderCreditsComposition(credits, { rows: grants });
+  assert.match(nodes.creditCompWrap.innerHTML, />将到期积分<\/th>/);
+  assert.match(nodes.creditCompWrap.innerHTML, /最早到期.*2026-11-30.*288\.79.*积分将到期/);
+  assert.match(nodes.creditCompWrap.innerHTML, /<tr><td[^>]*>a<\/td>(?:(?!<\/tr>).)*>2026-11-30<\/td>.*?>42\.29<\/b><\/td>/);
+  assert.match(nodes.creditCompWrap.innerHTML, /<tr><td[^>]*>b<\/td>(?:(?!<\/tr>).)*>2026-11-30<\/td>.*?>246\.50<\/b><\/td>/);
+  assert.match(nodes.creditCompWrap.innerHTML, /<tr><td[^>]*>c<\/td>(?:(?!<\/tr>).)*>2026-12-01<\/td>.*?>50\.00<\/b><\/td>/);
+  assert.doesNotMatch(nodes.creditCompWrap.innerHTML, />2026-11-29<\/td>/);
+  renderCreditsComposition(credits, null);
+  assert.match(nodes.creditCompWrap.innerHTML, />未获取<\/td>/);
+  assert.doesNotMatch(nodes.creditCompWrap.innerHTML, /288\.79/);
+  renderGrants();
+  assert.match(nodes.grantsWrap.innerHTML, /<th scope="col" class="credit-cell-center">到期日<\/th>/);
+  assert.match(nodes.grantsWrap.innerHTML, /签到奖励<\/td>.*>42<\/td>.*>2026-11-30<\/td>/);
 });
 
 console.log('');

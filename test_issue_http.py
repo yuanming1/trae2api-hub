@@ -9,6 +9,9 @@
       path= 时只导入该路径；非 dict 返回 502 而不是崩连接
   [5] /accounts/import/pat：add_from_refresh 返回 dict 时正确包成 {"imported":[dict]}
   [6] GET /v1/models：每条模型带 aliases（且含 id / upstream_key 形态）
+  [6b] 签到与福利中心：/diag/vm 给出真实检测；/tasks 的积分余额、连续签到天数、
+      今日签到状态来自真实解析；/accounts/credits/grants 列出福利积分包；
+      签到任务写流水后 /accounts/activity 带_rows 与 summary
 
 隔离与安全
   · 账号 / 用量全部指向临时目录（tempfile.mkdtemp），不碰仓库 accounts/usage
@@ -365,6 +368,168 @@ def main():
         check("entry.upstream_key 保留",
               entry.get("upstream_key") == "deepseek-v4.1-flash",
               entry.get("upstream_key"))
+
+        # ---------------------------------------------------------------
+        section("[6b] 签到与福利中心：/diag/vm、/tasks、积分包、签到流水（不联网）")
+        import trae_tasks as T
+        from test_issue_checkin_center import FakeClient, real_ent_usage, entitlement
+
+        code, doc, _ = http.request("GET", "/diag/vm", token=token)
+        check("GET /diag/vm -> 200", code == 200, code)
+        check("/diag/vm 给出真实检测结论（available 且 is_vm 为布尔）",
+              isinstance(doc, dict) and doc.get("available") is True
+              and isinstance(doc.get("is_vm"), bool), doc)
+        check("/diag/vm 不再是不带 is_vm 的空壳",
+              isinstance(doc, dict) and doc.get("vm") is doc.get("is_vm")
+              and doc.get("bridge_available") is False
+              and doc.get("source") == "local", doc)
+        check("/diag/vm 带证据与摘要",
+              isinstance(doc, dict) and isinstance(doc.get("evidence"), list)
+              and isinstance(doc.get("summary"), str) and bool(doc["summary"]), doc)
+
+        # 给池里放一个国内版账号，挂上实测形状的权益快照（不联网）
+        target = A.Account({
+            "uid": "checkin-http-1", "realm": "cn",
+            "token": "TEST-ACCESS-TOKEN-NOT-REAL",
+            "refreshToken": "TEST-REFRESH-NOT-REAL",
+            "expiredAt": int(time.time()) + 3600,
+        }, directory=acc_dir)
+        target.entitlement = entitlement("cn", real_ent_usage())
+        pool.accounts.append(target)
+
+        code, doc, _ = http.request(
+            "GET", "/tasks?realm=cn&uid=checkin-http-1", token=token)
+        summary = ((doc or {}).get("summary") or {}) if isinstance(doc, dict) else {}
+        check("GET /tasks?uid= -> 200", code == 200, code)
+        check("/tasks 积分余额取自上游 total_balance",
+              summary.get("energy") == 1969.47, summary.get("energy"))
+        check("/tasks 连续签到天数不是写死的 0",
+              isinstance(summary.get("streak_days"), int)
+              and summary.get("streak_days") >= 1, summary.get("streak_days"))
+        check("/tasks 今日签到状态 = 已签",
+              (summary.get("checkin") or {}).get("state") == "checked_in",
+              summary.get("checkin"))
+        check("/tasks 权益汇总带总额与已用",
+              (summary.get("entitlement") or {}).get("total") == 2600
+              and (summary.get("entitlement") or {}).get("consumed") == 630.53,
+              summary.get("entitlement"))
+
+        code, doc, _ = http.request("GET", "/accounts/credits/grants", token=token)
+        rows = ((doc or {}).get("rows") or []) if isinstance(doc, dict) else []
+        names = sorted(r.get("name") for r in rows if r.get("uid") == target.uid)
+        check("GET /accounts/credits/grants -> 200", code == 200, code)
+        check("积分包不再是空数组（列出该账号的福利积分包）",
+              names == sorted(["TraeCode 邀请好友奖励", "每月登录赠送",
+                               "新用户福利", "签到奖励"]),
+              names)
+        check("积分包行带 面额/已用/剩余",
+              bool(rows) and all(k in r for r in rows
+                                 for k in ("size", "used", "remain")), rows[:1])
+        check("积分包汇总带剩余与面额",
+              isinstance(doc, dict)
+              and isinstance((doc.get("summary") or {}).get("remain"), (int, float)),
+              doc)
+
+        saved_refresh = P.account_fetch_credits
+        refresh_calls = []
+
+        def fake_refresh(account):
+            refresh_calls.append(account.uid)
+            return {"ok": True}
+
+        P.account_fetch_credits = fake_refresh
+        try:
+            # epoch 0 必然超过 1 小时 TTL：首个请求允许一次逐账号强刷
+            P._TOKEN_USAGE_REFRESH["at"] = 0.0
+            code, doc, _ = http.request("GET", "/api/usage/token/", token=token)
+            usage_data = ((doc or {}).get("data") or {}) if isinstance(doc, dict) else {}
+            check("GET /api/usage/token/ -> 200", code == 200, code)
+            check("New API 兼容积分响应 code=true",
+                  isinstance(doc, dict) and doc.get("code") is True, doc)
+            check("总积分映射到 total_available",
+                  usage_data.get("total_available") == 1969.47, usage_data)
+            check("已用积分映射到 total_used",
+                  usage_data.get("total_used") == 630.53, usage_data)
+            check("总额度映射到 total_granted",
+                  usage_data.get("total_granted") == 2600, usage_data)
+            check("非无限额度标记为 false",
+                  usage_data.get("unlimited_quota") is False, usage_data)
+            check("过期快照触发一次逐账号强刷",
+                  set(refresh_calls) == {"http-uid-1", target.uid},
+                  refresh_calls)
+            check("强刷时间戳已收敛", P._TOKEN_USAGE_REFRESH["at"] > 0,
+                  P._TOKEN_USAGE_REFRESH["at"])
+
+            before = len(refresh_calls)
+            code, doc, _ = http.request("GET", "/api/usage/token/", token=token)
+            check("TTL 内只读本地快照",
+                  code == 200 and len(refresh_calls) == before,
+                  len(refresh_calls))
+
+            P._TOKEN_USAGE_REFRESH["at"] = time.time() - 3599.0
+            code, doc, _ = http.request("GET", "/api/usage/token/", token=token)
+            check("1 小时边界内不触发强刷",
+                  code == 200 and len(refresh_calls) == before,
+                  len(refresh_calls))
+
+            P._TOKEN_USAGE_REFRESH["at"] = time.time() - 3601.0
+            code, doc, _ = http.request("GET", "/api/usage/token/", token=token)
+            check("超过 1 小时再次触发强刷",
+                  code == 200 and len(refresh_calls) == before + 2,
+                  len(refresh_calls))
+            check("强刷失败也收敛 TTL", P._TOKEN_USAGE_REFRESH["at"] > 0,
+                  P._TOKEN_USAGE_REFRESH["at"])
+        finally:
+            P.account_fetch_credits = saved_refresh
+            P._TOKEN_USAGE_REFRESH["at"] = time.time()
+        code, doc, _ = http.request("GET", "/api/usage/token/")
+        check("未开鉴权时无凭据按现有契约放行", code == 200, code)
+
+        code, forecast, _ = http.request("GET", "/usage/remaining", token=token)
+        check("耗尽预测缺少积分消耗时返回未知",
+              code == 200 and forecast.get("days_left") is None, forecast)
+        now = time.time()
+        with open(P.USAGE_LOG, "a", encoding="utf-8") as log_file:
+            for age, credit, tokens, error in ((90000, 999, 999, False),
+                                                (60, 100, 500, False),
+                                                (30, 999, 999, True)):
+                log_file.write(json.dumps({"at": now - age, "account": target.uid,
+                                           "credit": credit, "total_tokens": tokens,
+                                           "error": error}) + "\n")
+        code, forecast, _ = http.request("GET", "/usage/remaining", token=token)
+        estimated = next((row for row in forecast.get("rows", [])
+                          if row.get("days_left") is not None), {})
+        check("耗尽预测按账号汇总近 24 小时的成功请求",
+              code == 200 and estimated.get("remain") == 1969.47
+              and estimated.get("used_24h_tokens") == 500
+              and estimated.get("used_24h_credit") == 100
+              and round(forecast.get("days_left") or 0, 3) == 19.695, forecast)
+
+        # 签到任务写流水（fake client，不联网），/accounts/activity 读得到
+        saved_client = T._client_module
+        T._client_module = lambda: FakeClient()
+        try:
+            result = T.run_checkin(target)
+        finally:
+            T._client_module = saved_client
+        check("单账号签到返回 ok", bool(result.get("ok")), result)
+        code, doc, _ = http.request("GET", "/accounts/activity?limit=50", token=token)
+        act = doc if isinstance(doc, dict) else {}
+        check("GET /accounts/activity -> 200", code == 200, code)
+        check("签到流水落盘并可读（kind=checkin, amount=100）",
+              any(r.get("kind") == "checkin" and r.get("amount") == 100
+                  for r in act.get("rows") or []), act.get("rows"))
+        check("签到流水带 summary（成功率卡片不再恒为 0）",
+              (act.get("summary") or {}).get("ok", 0) >= 1, act.get("summary"))
+        P.trae_activity.record(use_dir, "checkin", False)
+        code, limited, _ = http.request("GET", "/accounts/activity?limit=1", token=token)
+        check("30 天汇总独立于流水展示条数",
+              code == 200 and len(limited.get("rows", [])) == 1
+              and limited["summary"]["ok"] == act["summary"]["ok"]
+              and limited["summary"]["failed"] == act["summary"]["failed"] + 1,
+              limited)
+        pool.accounts.remove(target)
+        target.delete()
 
         # ---------------------------------------------------------------
         section("[7] 真实 helper + Handler 整合（统一 dict 契约）")

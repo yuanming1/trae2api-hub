@@ -39,38 +39,54 @@ def record(usage_dir, kind, ok, uid="", nickname="", realm="", detail="",
 
 
 def recent(usage_dir, limit=200, days=KEEP_DAYS):
-    """读最近事件（按时间倒序）；过期与坏行直接跳过。"""
+    """读最近事件（按时间倒序）；limit=None 时读取整个时间窗口。"""
     path = _path(usage_dir)
     cutoff = time.time() - days * 86400
     out = []
     seq = 0
-    try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                if float(row.get("ts") or 0) < cutoff:
-                    continue
-                seq += 1
-                row["_seq"] = seq
-                out.append(row)
-    except FileNotFoundError:
-        return []
-    except Exception:
-        return out
+    for source in (path + ".1", path):
+        try:
+            with open(source, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                        stamp = float(row.get("ts") or 0)
+                    except (ValueError, AttributeError, TypeError):
+                        continue
+                    if stamp >= cutoff:
+                        seq += 1
+                        out.append((stamp, seq, row))
+        except (OSError, UnicodeError):
+            continue
     # 同一毫秒写入的事件（Windows 计时精度约 15ms）靠写入顺序定先后：
     # 后写的更新——否则「成功/失败」两条会因时间戳相同而顺序不定。
-    out.sort(key=lambda r: (r.get("ts") or 0, r.get("_seq") or 0),
-             reverse=True)
-    for row in out:                 # _seq 只用于排序，不外泄到 API
-        row.pop("_seq", None)
-    try:
-        limit = max(1, min(1000, int(limit)))
-    except Exception:
-        limit = 200
-    return out[:limit]
+    out.sort(key=lambda item: item[:2], reverse=True)
+    if limit is not None:
+        try:
+            limit = max(1, min(1000, int(limit)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 200
+    return [row for _, _, row in out[:limit]]
+
+
+def summarize(rows):
+    """把流水压成看板「签到 / 领取成功率」要的三个数：成功、失败、累计积分。
+
+    积分是两位小数（上游按 credits 计），整数值就不带小数点。
+    """
+    ok = failed = 0
+    earned = 0.0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("ok"):
+            ok += 1
+            try:
+                earned += float(row.get("amount") or 0)
+            except (TypeError, ValueError):
+                pass
+        else:
+            failed += 1
+    total = round(earned, 2)
+    return {"ok": ok, "failed": failed,
+            "earned_credits": int(total) if total == int(total) else total}

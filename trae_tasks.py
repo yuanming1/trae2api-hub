@@ -30,7 +30,14 @@ issue #6：调度器后台签到默认 45s + 0~75s 抖动；手动 run_batch_che
   run_checkin(account, gap=1.0, only_daily=False, claim_gap=None)
   run_keepalive(pool, force=False, threshold_seconds=24*3600)
   invalidate_panel_cache(uid=None) / set_logger(fn)
+
+看板「签到与福利中心」的数据口径（见下文「签到状态 / 连续签到天数」一节）：
+  · 积分余额 = 上游 ide_user_ent_usage 的 total_balance（包内 credits_limit 减
+    usage.credits_amount 之和与之吻合）；国际版美元计费账号如实标「不适用」。
+  · 连续签到天数 = 上游「签到奖励」积分包的发放日 ∪ 本网关确认过的日子，
+    日界按北京时间；status 接口本身不返回历史。
 """
+import calendar
 import inspect
 import json
 import os
@@ -39,6 +46,7 @@ import re
 import sys
 import threading
 import time
+from math import isfinite
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -46,6 +54,11 @@ try:                                    # 账号层是运行期依赖；缺失�
     import trae_accounts
 except Exception:                       # pragma: no cover - 防御半成品仓库
     trae_accounts = None
+
+try:                                    # 签到/领取流水（只依赖标准库）
+    import trae_activity
+except Exception:                       # pragma: no cover - 防御半成品仓库
+    trae_activity = None
 
 # ---------------------------------------------------------------------------
 # 常量与落盘位置
@@ -73,6 +86,12 @@ TASKS_FILE_NAME = "tasks.json"
 HISTORY_LIMIT = 200
 PANEL_CACHE_TTL = 20                          # 兼容旧接口；新实现不做上游缓存
 DEFAULT_USAGE_DIR = os.path.join(HERE, "usage")
+# 签到日界：官方客户端按北京时间（UTC+8）切天（main.js 的 beijingDayKey），而网关
+# 可能部署在任意时区 —— 「今天签没签」「连续几天」都不能用机器本地时间算。
+CHECKIN_TZ_OFFSET = 8 * 3600
+CHECKIN_DAY_SECONDS = 86400
+CHECKIN_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+CHECKIN_HISTORY_DAYS = 730                    # 本地签到日明细上限（约两年）
 
 TASK_ORDER = ("daily_checkin", "token_keepalive", "usage_refresh",
               "catalog_refresh", "model_probe", "expiry_reminder")
@@ -357,6 +376,8 @@ def _normalize_epoch(value):
         return 0
     if isinstance(value, (int, float)):
         val = float(value)
+        if not isfinite(val):
+            return 0
         return val / 1000.0 if val > 1e11 else val
     text = str(value).strip()
     try:
@@ -376,6 +397,11 @@ def _normalize_epoch(value):
 
 def _uid_of(account):
     return str(getattr(account, "uid", "") or "")
+
+
+def account_display_name(account):
+    """看板展示名（脱敏）；供网关路由在 trae_tasks 之外复用同一套取名规则。"""
+    return _name_of(account)
 
 
 def _name_of(account):
@@ -749,16 +775,26 @@ def _credits_from_entitlement(source, account):
     if not digest.get("ok"):
         return None
     updated = int(getattr(account, "usage_updated_at", 0) or 0)
-    remain = int(digest.get("remain") or 0)
-    total = int(digest.get("total") or 0)
-    return {
+    unit = str(digest.get("unit") or "")
+    remain = _round_credit(digest.get("remain"))
+    total = _round_credit(digest.get("total"))
+    # 国际版免费版按美元/请求计费，没有「积分余额」这一项。旧逻辑把请求限额
+    # （advanced_model_request_limit）当成积分总额，余额恒为 0，看着像积分耗尽。
+    inapplicable = (unit != "credits"
+                    and str(digest.get("billing") or "") == "dollar")
+    known = True if unit == "credits" else (bool(remain or total)
+                                            and not inapplicable)
+    view = {
         "ok": True,
         # 真实 pay 结构没有「余额」字段：不要把缺失当 0 展示/累加
-        "quota_known": bool(remain or total),
+        "quota_known": known,
         "remain": remain,
         "size": total,
+        "consumed": digest.get("consumed"),
         "exceeded": bool(digest.get("exceeded")),
         "unknown": False,
+        "unit": unit,
+        "inapplicable": inapplicable,
         "expires_at": int(digest.get("expires_at") or 0),
         "updated_at": _iso(updated) if updated else "",
         "packages": digest.get("benefits") or [],
@@ -766,6 +802,9 @@ def _credits_from_entitlement(source, account):
         "plan": digest.get("plan") or "",
         "trial": digest.get("trial") or {},
     }
+    if inapplicable:
+        view["reason"] = "国际版按美元/请求计费，上游不提供积分余额"
+    return view
 
 
 def _credits_digest(account):
@@ -826,12 +865,38 @@ def _as_int(value):
         return 0
 
 
+def _as_number(value):
+    """数值化：bool / None / 非数值一律 None。与 _as_int 的区别是**不把缺失当成 0**。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _round_credit(value):
+    """积分是两位小数的浮点（total_balance: 1969.47）；整数值就不带小数点。"""
+    num = _as_number(value)
+    if num is None:
+        return 0
+    out = round(num, 2)
+    return int(out) if out == int(out) else out
+
+
+def _find_number_exact(obj, names):
+    """同 _find_number，但保留小数；找不到返回 None（不退化成 0）。"""
+    return _as_number(_find_key(obj, names))
+
+
 def _account_brief(account, snapshot=None):
     snapshot = snapshot or {}
     now = time.time()
     expires = _expires_at(account)
     refresh_expires = _refresh_expires_at(account)
-    credits = snapshot.get("credits") or _credits_digest(account)
+    credits = _summary_credits(account, snapshot)
     usage = snapshot.get("usage") or None
     if not usage:
         stored_usage = getattr(account, "usage", None)
@@ -1021,7 +1086,7 @@ def _digest_usage(payload, source=""):
     return usage
 
 
-def _normalize_benefit(item):
+def _normalize_benefit(item, now=None):
     """兼容两种权益包形状：
 
     · 通用扁平结构（name/remain/total/expires_at）；
@@ -1065,6 +1130,37 @@ def _normalize_benefit(item):
                 quota.get("advanced_model_request_limit")
                 or quota.get("premium_model_fast_request_limit")
                 or quota.get("basic_usage_limit"))
+    # 发放时间 / 包类型：签到奖励包的 start_time 就是签到当天（连续天数的上游依据）
+    package_extra = {}
+    product_extra = base.get("product_extra")
+    if isinstance(product_extra, dict) and isinstance(
+            product_extra.get("package_extra"), dict):
+        package_extra = product_extra["package_extra"]
+    granted = _normalize_epoch(base.get("start_time")
+                               or item.get("start_time")
+                               or item.get("startTime")) or 0
+    if granted:
+        benefit["start_at"] = int(granted)
+    if (_as_number(package_extra.get("package_source_type")) == 9
+            or "签到" in str(name) or "签到" in str(item.get("group_name") or "")
+            or "签到" in str(package_extra.get("package_name") or "")):
+        benefit["kind"] = "checkin"
+    used = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+    limit_num = _as_number(quota.get("credits_limit")) if quota else None
+    if limit_num is not None and isfinite(limit_num):
+        # Trae 真实福利积分包（ide_user_ent_usage）：面额 = quota.credits_limit，
+        # 已用 = usage.credits_amount。上游不给 remain，这里据实相减；过期的包剩余记 0。
+        used_num = _as_number(used.get("credits_amount")) or 0.0
+        if not isfinite(used_num):
+            return benefit
+        left = max(0.0, limit_num - used_num)
+        if benefit["expires_at"] and benefit["expires_at"] <= (
+                time.time() if now is None else now):
+            left = 0.0
+        benefit["unit"] = "credits"
+        benefit["total"] = _round_credit(limit_num)
+        benefit["used"] = _round_credit(used_num)
+        benefit["remain"] = _round_credit(left)
     return benefit
 
 
@@ -1149,14 +1245,40 @@ def _digest_entitlement(payload, source=""):
                 if normalized:
                     normalized["name"] = normalized["name"] or str(key)[:80]
                     benefits.append(normalized)
-    remain = _first_number(roots, ("remain", "remaining", "balance",
-                                   "credits", "credit", "quota_remain"))
-    total = _first_number(roots, ("total", "size", "quota", "total_quota",
-                                  "limit"))
-    if not remain and benefits:
-        remain = sum(b["remain"] for b in benefits)
+    # Trae 真实结构（ide_user_ent_usage）：积分余额在 total_balance，总额/已用在
+    # usage_summary；每个包是 quota.credits_limit 减 usage.credits_amount。旧逻辑只认
+    # remain/balance 这类键，真实响应里一个都没有，于是所有账号都被判成「余额未知」。
+    usage_summary = next((root.get("usage_summary") for root in roots
+                          if isinstance(root, dict)
+                          and isinstance(root.get("usage_summary"), dict)), {})
+    credit_packs = [b for b in benefits if b.get("unit") == "credits"]
+    # 键名要先过 _norm_key（去下划线小写）才能和 _find_key 的匹配口径对上
+    balance = _find_number_exact(roots, {_norm_key("total_balance")})
+    if balance is None and any(float(b.get("total") or 0) > 0
+                               for b in credit_packs):
+        # 没有汇总余额就按包相减求和（口径与 total_balance 一致）
+        balance = sum(float(b.get("remain") or 0) for b in credit_packs)
+    unit = "credits" if balance is not None else ""
+    remain = (_round_credit(balance) if balance is not None else
+              _first_number(roots, ("remain", "remaining", "balance",
+                                    "credits", "credit", "quota_remain")))
+    total = _find_number_exact(usage_summary, {_norm_key("total_amount")})
+    if total is not None:
+        total = _round_credit(total)
+    else:
+        total = _first_number(roots, ("total", "size", "quota", "total_quota",
+                                      "limit"))
+    if balance is None and not remain and benefits:
+        remain = _round_credit(sum(float(b["remain"]) for b in benefits))
     if not total and benefits:
-        total = sum(b["total"] for b in benefits)
+        total = _round_credit(sum(float(b["total"]) for b in benefits))
+    consumed = _find_number_exact(usage_summary, {_norm_key("consumed_amount")})
+    billing = ""
+    billing_root = ent_usage if ent_usage is not None else payload
+    if _find_bool(billing_root, {"iscreditsbilling"}):
+        billing = "credits"
+    elif _find_bool(billing_root, {"isdollarusagebilling"}):
+        billing = "dollar"
     expires_raw = _first_value(roots, ("expiresat", "expireat", "expiredat",
                                        "expires", "endtime", "enddate"))
     expires_at = int(_normalize_epoch(expires_raw) or 0)
@@ -1183,6 +1305,9 @@ def _digest_entitlement(payload, source=""):
         "plan": str(plan)[:80] if isinstance(plan, (str, int, float)) else "",
         "remain": remain,
         "total": total,
+        "consumed": _round_credit(consumed) if consumed is not None else None,
+        "unit": unit,
+        "billing": billing,
         "expires_at": expires_at,
         "exceeded": _find_bool(ent_usage if ent_usage is not None else payload,
                                {"exceeded", "isquotaexceeded",
@@ -1421,7 +1546,335 @@ def _reminder_counts(alerts):
 
 
 # ---------------------------------------------------------------------------
-# 任务 1：Token 保活
+# 签到状态 / 连续签到天数
+# ---------------------------------------------------------------------------
+def checkin_day_key(ts=None):
+    """签到日（北京时间的 YYYY-MM-DD）：epoch + 8h 后取 UTC 日期。"""
+    moment = time.time() if ts is None else float(ts)
+    return time.strftime("%Y-%m-%d", time.gmtime(moment + CHECKIN_TZ_OFFSET))
+
+
+def _checkin_day_shift(day, delta):
+    """日期键加减天数；非法输入返回空串。"""
+    try:
+        base = calendar.timegm(time.strptime(str(day), "%Y-%m-%d"))
+    except (TypeError, ValueError):
+        return ""
+    moment = base + int(delta) * CHECKIN_DAY_SECONDS
+    return time.strftime("%Y-%m-%d", time.gmtime(moment))
+
+
+def _checkin_state_of(account):
+    """账号快照 extra.checkin（只读副本；不是 dict 一律当空）。"""
+    extra = getattr(account, "extra", None)
+    state = extra.get("checkin") if isinstance(extra, dict) else None
+    return dict(state) if isinstance(state, dict) else {}
+
+
+def _checkin_at_epoch(state):
+    """快照的查询时间 -> epoch。
+
+    优先 at_ts；旧快照只有 at（_iso 写的网关本地时间），按机器本地时区解析。
+    解析不了返回 0 —— 注意不能借 _normalize_epoch：它把无时区字符串当 UTC。
+    """
+    ts = _as_number(state.get("at_ts"))
+    if ts:
+        return float(ts)
+    text = str(state.get("at") or "").strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(text, fmt))
+        except ValueError:
+            continue
+    return 0
+
+
+def _local_checkin_days(state):
+    """本网关确认过签到的日期（升序去重）。
+
+    旧快照没有 days 明细时，退化为 at 那一天（当时 checked_in=True）。
+    """
+    days = set()
+    raw = state.get("days")
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            text = str(item or "").strip()
+            if CHECKIN_DAY_RE.match(text):
+                days.add(text)
+    if not days and state.get("checked_in"):
+        legacy = _checkin_at_epoch(state)
+        if legacy:
+            days.add(checkin_day_key(legacy))
+    return sorted(days)
+
+
+def _entitlement_pack_list(source):
+    """权益里的原始积分包列表（fetch_entitlement 封装或上游原始 JSON 都认）。"""
+    if not isinstance(source, dict):
+        return []
+    roots = [source]
+    for key in ("ent_usage", "entUsage", "pay_status", "payStatus"):
+        if isinstance(source.get(key), dict):
+            roots.append(source[key])
+    for root in roots:
+        packs = root.get("user_entitlement_pack_list")
+        if isinstance(packs, list):
+            return [item for item in packs if isinstance(item, dict)]
+    return []
+
+
+def credit_packs(account, now=None):
+    """福利积分包（真实 Trae 结构），按到期时间升序；只含带 credits_limit 的包。"""
+    packs = []
+    for item in _entitlement_pack_list(getattr(account, "entitlement", None)):
+        pack = _normalize_benefit(item, now=now)
+        if pack and pack.get("unit") == "credits":
+            packs.append(pack)
+    packs.sort(key=lambda b: (int(b.get("expires_at") or 0), str(b.get("name"))))
+    return packs
+
+
+def credit_balance_for_routing(account, now=None):
+    """返回已知的积分余额，美元/请求额度和未知余额返回 None。"""
+    entitlement = getattr(account, "entitlement", None)
+    if not isinstance(entitlement, dict):
+        return None
+    usage = entitlement.get("ent_usage", entitlement.get("entUsage", entitlement))
+    if not isinstance(usage, dict):
+        return None
+    if usage.get("is_dollar_usage_billing") and not usage.get("is_credits_billing"):
+        return None
+
+    balance = _as_number(usage.get("total_balance"))
+    summary = usage.get("usage_summary")
+    if balance is None and usage.get("is_credits_billing") and isinstance(summary, dict):
+        total = _as_number(summary.get("total_amount"))
+        used = _as_number(summary.get("consumed_amount"))
+        if total is not None and used is not None and isfinite(total) and isfinite(used):
+            balance = max(0, total - used)
+    if balance is not None and (not isfinite(balance) or balance < 0):
+        balance = None
+
+    now = time.time() if now is None else now
+    packs = [pack for pack in credit_packs(account, now=0) if pack["total"] > 0]
+    if packs:
+        pack_balance = _round_credit(sum(pack["remain"] for pack in packs))
+        # 扣掉快照中仍计入余额、现在已到期的包。
+        if balance is None or _round_credit(balance) == pack_balance:
+            return _round_credit(sum(pack["remain"] for pack in packs
+                                     if not pack["expires_at"] or pack["expires_at"] > now))
+    return balance
+
+
+_CREDIT_SAMPLE_INTERVAL = 3600
+_CREDIT_SAMPLE_WINDOW = 24 * _CREDIT_SAMPLE_INTERVAL
+
+
+def record_credit_usage_sample(account, entitlement, now):
+    """Save hourly observations of the upstream credit-pack consumption counters."""
+    counters = []
+    for item in _entitlement_pack_list(entitlement):
+        base = item.get("entitlement_base_info")
+        usage = item.get("usage")
+        if not isinstance(base, dict) or not isinstance(usage, dict):
+            continue
+        quota = item.get("quota")
+        if not isinstance(quota, dict):
+            quota = base.get("quota")
+        if not isinstance(quota, dict) or quota.get("credits_limit") is None:
+            continue
+        used = _as_number(usage.get("credits_amount", 0))
+        pack_id = base.get("entitlement_id")
+        if pack_id and used is not None and isfinite(used) and used >= 0:
+            counters.append([str(pack_id), _normalize_epoch(base.get("start_time")), used])
+    if not counters:
+        return
+    cutoff = now - _CREDIT_SAMPLE_WINDOW - _CREDIT_SAMPLE_INTERVAL
+    history = [sample for sample in (account.extra.get("credit_usage_samples") or [])
+               if cutoff <= sample[0] <= now]
+    if history and now - history[-1][0] < _CREDIT_SAMPLE_INTERVAL:
+        return
+    account.extra["credit_usage_samples"] = [*history, [now, counters]]
+
+
+def estimated_daily_credit_usage(account, now):
+    """Estimate the daily rate from two recent observations of the same counters."""
+    history = (getattr(account, "extra", None) or {}).get("credit_usage_samples") or []
+    if len(history) < 2:
+        return 0.0
+    end, latest = history[-1]
+    if not 0 <= now - end < _CREDIT_SAMPLE_WINDOW:
+        return 0.0
+    cutoff = now - _CREDIT_SAMPLE_WINDOW - _CREDIT_SAMPLE_INTERVAL
+    baseline = next((sample for sample in history[:-1] if sample[0] >= cutoff), None)
+    if baseline is None:
+        return 0.0
+    start, previous = baseline
+    elapsed = end - start
+    if elapsed < _CREDIT_SAMPLE_INTERVAL:
+        return 0.0
+    previous_used = {(pack_id, issued): used for pack_id, issued, used in previous}
+    consumed = 0.0
+    for pack_id, issued, used in latest:
+        before = previous_used.get((pack_id, issued))
+        if before is not None:
+            consumed += max(0, used - before)
+        elif start < issued <= end:
+            consumed += used
+    return consumed * _CREDIT_SAMPLE_WINDOW / elapsed
+
+
+def _upstream_checkin_days(account):
+    """上游签到日：每签到一个就发放一个「签到奖励」积分包，start_time 即签到当天。
+
+    上游只保留未过期的包（有效期 31 天），所以这段历史最长回看 31 天。
+    """
+    days = set()
+    for pack in credit_packs(account):
+        if pack.get("kind") == "checkin" and pack.get("start_at"):
+            days.add(checkin_day_key(pack["start_at"]))
+    return days
+
+
+def checkin_streak(account, today=None):
+    """连续签到天数。
+
+    上游 checkin_credits/status 不返回签到历史，签到日取两处之并集：
+      · 上游「签到奖励」积分包的发放日（换机器/重装网关也还在）；
+      · 本网关自己确认过的日子（今天刚签、权益快照还没刷新时也算得上）。
+    返回 {days, end, alive, today}：今天已签 -> days 为当前连续天数；今天没签但
+    昨天签了 -> days 不变（alive=True，今天待签）；断签 -> days=0。
+    """
+    day = today or checkin_day_key()
+    days = set(_local_checkin_days(_checkin_state_of(account)))
+    days |= _upstream_checkin_days(account)
+    checked_today = day in days
+    end = day if checked_today else _checkin_day_shift(day, -1)
+    streak = 0
+    cursor = end
+    while cursor and cursor in days:
+        streak += 1
+        cursor = _checkin_day_shift(cursor, -1)
+    if not streak:
+        end = ""
+    return {"days": streak, "end": end, "alive": streak > 0,
+            "today": checked_today}
+
+
+def _persist_account(account):
+    """账号落盘；没有 save()（旧骨架/测试桩）或写失败都不影响主流程。"""
+    save = getattr(account, "save", None)
+    if not callable(save):
+        return False
+    try:
+        save()
+        return True
+    except Exception:                               # noqa: BLE001
+        return False
+
+
+def store_checkin_result(account, result, ts=None):
+    """把一次签到结果写进账号快照 extra.checkin，返回写入后的快照。
+
+    result 认两种形状：trae_client.claim_checkin 的结果（带 raw）或
+    checkin_credits/status 的原始响应。days 明细只增不删；确认 checked_in 时
+    把当天记进去（幂等），hourly 轮询不会重复计数，也只有「新的一天」才落盘。
+    """
+    if not isinstance(result, dict):
+        return {}
+    moment = time.time() if ts is None else float(ts)
+    raw = result.get("raw") if isinstance(result.get("raw"), dict) else {}
+    status = raw.get("status") if isinstance(raw.get("status"), dict) else raw
+    source = status or result
+    extra = getattr(account, "extra", None)
+    if not isinstance(extra, dict):
+        try:
+            account.extra = extra = {}
+        except Exception:                           # noqa: BLE001
+            return {}
+    state = _checkin_state_of(account)
+    # 「今天是否已经记过」要按**写入前**的快照判断：旧快照靠 at 回退种子，
+    # 如果先写了新的 at 再取种子，种子永远是今天，新的一天就永远不落盘。
+    known_days = set(_local_checkin_days(state))
+    checked_in = bool(result.get("checked_in"))
+    day = checkin_day_key(moment)
+    state["at"] = _iso(moment)
+    state["at_ts"] = int(moment)
+    state["checked_in"] = checked_in
+    credits = _as_number(result.get("credits"))
+    if credits is not None:
+        state["credits"] = _round_credit(credits)
+    if "earned_credit" in result:
+        earned = _as_number(result.get("earned_credit"))
+        state["earned_credit"] = _round_credit(earned) if earned else 0
+    for key in ("extra_credits", "enable", "did_checked_in"):
+        if key in source:
+            state[key] = source[key]
+    new_day = False
+    if checked_in:
+        if day not in known_days:
+            new_day = True
+        known_days.add(day)
+        state["days"] = sorted(known_days)[-CHECKIN_HISTORY_DAYS:]
+    extra["checkin"] = state
+    if new_day:
+        _persist_account(account)
+    return dict(state)
+
+
+def checkin_view(account, today=None):
+    """单账号签到视图（看板「今日签到」卡片与连续天数）。"""
+    day = today or checkin_day_key()
+    view = {"supported": False, "state": "unsupported",
+            "detail": "国际版没有每日签到接口",
+            "streak_days": 0, "streak_end": "", "streak_alive": False,
+            "streak_today": None, "checked_in": None, "credits": None,
+            "extra_credits": None, "at": ""}
+    realm = str(getattr(account, "realm", "") or "cn").lower()
+    if realm != "cn":
+        return view
+    state = _checkin_state_of(account)
+    streak = checkin_streak(account, day)
+    at_ts = _checkin_at_epoch(state)
+    fresh = bool(at_ts) and checkin_day_key(at_ts) == day
+    checked_in = bool(state.get("checked_in"))
+    if state.get("enable") is False:
+        view_state, detail = "disabled", "上游未对该账号开放每日签到"
+    elif (fresh and checked_in) or streak["today"]:
+        view_state, detail = "checked_in", "今日已签到，签到积分已到账"
+    elif fresh:
+        view_state, detail = "pending", "今日尚未签到"
+    else:
+        view_state = "unknown"
+        detail = "签到状态待刷新（上次查询 %s）" % (state.get("at") or "无记录")
+    view.update({
+        "supported": True, "state": view_state, "detail": detail,
+        "streak_days": streak["days"], "streak_end": streak["end"],
+        "streak_alive": streak["alive"], "streak_today": streak["today"],
+        # None = 今天的状态未知（快照不是今天的，上游也没有今天的签到包）
+        "checked_in": True if streak["today"] else (checked_in if fresh else None),
+        "credits": state.get("credits"),
+        "extra_credits": state.get("extra_credits"),
+        "at": state.get("at") or "",
+    })
+    return view
+
+
+def _record_checkin_activity(account, ok, amount=0, detail=""):
+    """签到流水（看板「签到 / 领取成功率」）；任何异常都吞掉，不影响签到本身。"""
+    if trae_activity is None:
+        return
+    try:
+        trae_activity.record(usage_dir(), "checkin", ok,
+                             uid=_uid_of(account), nickname=_name_of(account),
+                             realm=str(getattr(account, "realm", "") or ""),
+                             detail=detail, amount=amount)
+    except Exception:                               # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 任务 1：每日签到
 # ---------------------------------------------------------------------------
 def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                        pacing=None, **kwargs):
@@ -1473,7 +1926,9 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
             msg = _scrub(str(exc), 200)
             logs.append("! [%s] 签到失败：%s" % (name, msg))
             snapshot[uid] = {"ok": False, "error": msg, "earned_credit": 0}
+            _record_checkin_activity(account, False, detail=msg[:160])
             continue
+        earned = 0
         if res.get("ok"):
             if res.get("already"):
                 already += 1
@@ -1481,7 +1936,8 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                             % (name, res.get("credits")))
             else:
                 checked += 1
-                earned_total += int(res.get("earned_credit") or 0)
+                earned = int(res.get("earned_credit") or 0)
+                earned_total += earned
                 logs.append("✓ [%s] 签到成功，到账 +%s（积分 %s）"
                             % (name, res.get("earned_credit") or 0,
                                res.get("credits") or 0))
@@ -1491,13 +1947,15 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                         % (name, res.get("message") or "未知原因"))
         snapshot[uid] = dict(res)
         try:
-            account.extra = dict(getattr(account, "extra", {}) or {})
-            account.extra["checkin"] = {
-                "at": _iso(), "checked_in": bool(res.get("checked_in")),
-                "credits": res.get("credits"), "earned_credit": res.get("earned_credit") or 0,
-            }
+            # 连续签到天数靠这份快照跨重启保留（store_checkin_result 只在新的一天落盘）
+            store_checkin_result(account, res)
         except Exception:
             pass
+        if not res.get("already"):
+            # 「今日已签」的 hourly 轮询不记流水，否则成功率面板全是 +0 的重复行
+            _record_checkin_activity(
+                account, bool(res.get("ok")), amount=earned,
+                detail=str(res.get("message") or "").strip()[:160])
     ok = failed == 0
     finished = time.time()
     summary = ("每日签到：新签 %d，已签 %d，跳过 %d，失败 %d，到账 %s"
@@ -2159,25 +2617,25 @@ def _describe_usage(record, accounts, snapshots):
                    stats.get("failed", 0)))
     else:
         base = "尚未刷新权益/用量"
-    remain = 0
+    remain = 0.0
     unknown = 0
     tokens = 0
     for account in accounts:
         snapshot = snapshots.get(_uid_of(account)) or {}
-        credits = snapshot.get("credits") or _credits_digest(account)
+        credits = _summary_credits(account, snapshot)
         if (credits.get("unknown") or credits.get("quota_known") is False
                 or not credits.get("ok")):
             unknown += 1
         else:
-            remain += int(credits.get("remain") or 0)
+            remain += float(credits.get("remain") or 0)
         usage = snapshot.get("usage") or {}
         if usage.get("ok"):
             tokens += int(usage.get("total_tokens") or 0)
-    extra = "；余额合计 %s" % remain
+    extra = "；余额合计 %s" % _round_credit(remain)
     if tokens:
         extra += "；用量合计 %s tokens" % tokens
     if unknown:
-        extra += "（%d 个账号额度未知）" % unknown
+        extra += "（%d 个账号余额未知或无积分余额）" % unknown
     return base + extra
 
 
@@ -2290,7 +2748,7 @@ def _travel_summary(accounts, snapshots):
         if not ent.get("ok"):
             continue
         ok_count += 1
-        remain += int(ent.get("remain") or 0)
+        remain += float(ent.get("remain") or 0)
         ent_exp = int(ent.get("expires_at") or 0)
         if ent_exp and (not expires or ent_exp < expires):
             expires = ent_exp
@@ -2302,7 +2760,9 @@ def _travel_summary(accounts, snapshots):
         return {"state": "unknown", "detail": "尚未刷新权益",
                 "label": "权益包"}
     if remain > 0 and (not expires or expires > now):
-        return {"state": "arrived", "reward_credit": remain,
+        # remain 是真实余额，不是「有包可领」：Trae 没有可领取的 Pro 福利包，
+        # 这里不能回 arrived（旧看板会据此渲染「Pro 包可领取！」）。
+        return {"state": "active", "active": True, "reward_credit": 0,
                 "detail": "权益包剩余 %s（%s）" % (remain, plan or "未知套餐"),
                 "expires_at": expires, "source": source, "label": "权益包"}
     active = [b for b in benefits
@@ -2318,28 +2778,91 @@ def _travel_summary(accounts, snapshots):
             "expires_at": expires, "source": source, "label": "权益包"}
 
 
+def _summary_credits(account, snapshot):
+    """看板用的额度视图。
+
+    账号当前的权益快照能解析出余额就用它：落盘快照是同一份数据在上次刷新时的
+    摘要，只会一样旧或更旧 —— 旧版解析逻辑写下的「未知」、或重启后本轮刷新还没
+    跑完（签到错峰要几分钟）时，不至于整列「未知」。上游这一轮退化成未知时，
+    保留落盘里上一份已知余额，而不是来回跳。
+    """
+    live = _credits_digest(account)
+    snap = snapshot.get("credits") or {}
+
+    def known(view):
+        return bool(view.get("ok") and not view.get("unknown")
+                    and view.get("quota_known") is not False)
+
+    if known(live):
+        return live
+    if live.get("ok") and live.get("inapplicable"):
+        return live                 # 国际版美元计费：上游没有积分余额这一项
+    if known(snap):
+        return snap                 # 这一轮上游退化成未知：沿用上一份已知余额
+    return live if live.get("ok") else (snap or live)
+
+
+def _live_entitlement(account):
+    """账号当前权益快照的归一化结果；没有/解析不了返回 {}。"""
+    stored = getattr(account, "entitlement", None)
+    if isinstance(stored, dict) and stored:
+        digest = _digest_entitlement(stored, "account.entitlement")
+        if digest.get("ok"):
+            return digest
+    return {}
+
+
 def _build_summary(accounts, state, mode=None, realm=None):
     snapshots = state.get("accounts") or {}
     now = time.time()
-    energy = 0
+    day = checkin_day_key(now)
+    energy = 0.0
     unknown_uids = []
+    excluded = []
     usage_total = {"input_tokens": 0, "output_tokens": 0,
                    "total_tokens": 0, "cache_read_tokens": 0,
                    "cache_write_tokens": 0, "requests": 0,
                    "remaining": 0, "accounts_ok": 0,
                    "source": ""}
-    ent_total = {"ok": 0, "remain": 0, "total": 0, "expires_at": 0,
-                 "source": "", "plan": ""}
+    ent_total = {"ok": 0, "remain": 0, "total": 0, "consumed": 0,
+                 "expires_at": 0, "source": "", "plan": ""}
     reminders = []
+    packs = []
+    pack_count = 0
+    checkin_views = {}
+    checkin_done = checkin_total = 0
+    checkin_pending = 0
+    streak_best = {"days": 0, "end": "", "alive": False, "today": None}
     for account in accounts:
         uid = _uid_of(account)
         snapshot = snapshots.get(uid) or {}
-        credits = snapshot.get("credits") or _credits_digest(account)
+        credits = _summary_credits(account, snapshot)
         if (credits.get("unknown") or credits.get("quota_known") is False
                 or not credits.get("ok")):
             unknown_uids.append(uid)
+            excluded.append({"uid": uid,
+                             "inapplicable": bool(credits.get("inapplicable")),
+                             "reason": str(credits.get("reason") or "")})
         else:
-            energy += int(credits.get("remain") or 0)
+            energy += float(credits.get("remain") or 0)
+        account_packs = credit_packs(account)
+        pack_count += len(account_packs)
+        if mode != "all":
+            packs = account_packs
+        view = checkin_view(account, day)
+        checkin_views[uid] = view
+        if view["supported"]:
+            checkin_total += 1
+            if view["state"] == "checked_in":
+                checkin_done += 1
+            elif view["state"] == "pending":
+                checkin_pending += 1
+            if ((view["streak_days"], view["streak_today"] is True)
+                    > (streak_best["days"], streak_best["today"] is True)):
+                streak_best = {"days": view["streak_days"],
+                               "end": view["streak_end"],
+                               "alive": view["streak_alive"],
+                               "today": view["streak_today"]}
         usage = snapshot.get("usage") or {}
         if not usage:
             stored_usage = getattr(account, "usage", None)
@@ -2353,15 +2876,12 @@ def _build_summary(accounts, state, mode=None, realm=None):
                 usage_total[key] += int(usage.get(key) or 0)
             usage_total["source"] = usage_total["source"] or str(
                 usage.get("source") or "")
-        ent = snapshot.get("entitlement") or {}
-        if not ent:
-            stored_ent = getattr(account, "entitlement", None)
-            if isinstance(stored_ent, dict) and stored_ent:
-                ent = _digest_entitlement(stored_ent, "account.entitlement")
+        ent = _live_entitlement(account) or snapshot.get("entitlement") or {}
         if ent.get("ok"):
             ent_total["ok"] += 1
-            ent_total["remain"] += int(ent.get("remain") or 0)
-            ent_total["total"] += int(ent.get("total") or 0)
+            ent_total["remain"] += float(ent.get("remain") or 0)
+            ent_total["total"] += float(ent.get("total") or 0)
+            ent_total["consumed"] += float(ent.get("consumed") or 0)
             ent_exp = int(ent.get("expires_at") or 0)
             if ent_exp and (not ent_total["expires_at"]
                             or ent_exp < ent_total["expires_at"]):
@@ -2375,15 +2895,35 @@ def _build_summary(accounts, state, mode=None, realm=None):
                                realm=str(getattr(account, "realm", "") or ""))
                           for a in alerts])
     reminders.sort(key=lambda a: _ALERT_ORDER.get(a.get("level"), 9))
+    energy_value = _round_credit(energy)
+    if mode != "all" and accounts:
+        checkin = dict(checkin_views.get(_uid_of(accounts[0]))
+                       or checkin_view(accounts[0], day))
+        checkin["total"] = 1 if checkin.get("supported") else 0
+        checkin["checked_in_count"] = 1 if checkin.get("state") == "checked_in" else 0
+        # 单账号视图就报这个账号自己的连续天数（哪怕是 0），不拿批量的「最长」来顶
+        streak = {"days": checkin["streak_days"], "end": checkin["streak_end"],
+                  "alive": checkin["streak_alive"], "today": checkin["streak_today"]}
+    else:
+        checkin = _batch_checkin_summary(checkin_total, checkin_done,
+                                         checkin_pending)
+        streak = streak_best
     summary = {
         "mode": mode,
         "realm": realm or "",
         "accounts_total": len(accounts),
-        "energy": energy,
-        "streak_days": 0,
+        "energy": energy_value,
+        # 旧值是写死的 0；现在单账号 = 当前连续天数，批量 = 最长那个账号
+        "streak_days": streak["days"],
+        "streak_end": streak["end"],
+        "streak_alive": streak["alive"],
+        "streak_today": streak["today"],
+        "checkin": checkin,
+        "credit_packs": packs,
+        "credit_packs_count": pack_count,
         "plan": "全部账号" if mode == "all" else (
             str(getattr(accounts[0], "plan", "") or "-") if accounts else "-"),
-        "credits": {"remain": energy},
+        "credits": {"remain": energy_value},
         "codes": [],
         "travel": _travel_summary(accounts, snapshots),
         "usage": usage_total,
@@ -2397,15 +2937,46 @@ def _build_summary(accounts, state, mode=None, realm=None):
                         for row in (_task_row(d, state, accounts, mode)
                                     for d in TASK_DEFS)},
     }
+    for key in ("remain", "total", "consumed"):
+        ent_total[key] = _round_credit(ent_total[key])
     if unknown_uids:
         summary["credits_unknown_accounts"] = unknown_uids
+        for row in excluded:
+            row["reason"] = row["reason"] or (
+                "国际版按美元/请求计费，上游不提供积分余额" if row["inapplicable"]
+                else "余额未知（上游未提供余额字段或刷新失败，等待下次成功刷新）")
+        summary["credits_excluded"] = excluded
         # 单账号视图沿用旧 dashboard 的「未知 ≠ 0」契约（energy=null + 说明）
-        if mode != "all" and not energy:
+        if mode != "all" and len(unknown_uids) == len(accounts):
             summary["energy"] = None
-            summary["credits_unknown"] = True
-            summary["energy_note"] = ("余额未知（上游未提供余额字段或刷新失败，"
-                                      "等待下次成功刷新）")
+            summary["credits"]["remain"] = None
+            summary["energy_note"] = excluded[0]["reason"]
+            if excluded[0]["inapplicable"]:
+                summary["energy_inapplicable"] = True
+            else:
+                summary["credits_unknown"] = True
     return summary
+
+
+def _batch_checkin_summary(total, done, pending):
+    """批量视图的「今日签到」：把各账号状态压成一句进度。"""
+    left = total - done
+    if not total:
+        return {"supported": False, "state": "unsupported",
+                "detail": "当前视图里没有国内版账号（国际版没有每日签到接口）",
+                "checked_in_count": 0, "total": 0}
+    if not left:
+        state, detail = "all_done", "%d 个国内版账号今日都已签到" % total
+    elif done:
+        state = "mixed"
+        detail = "今日已签 %d / %d，还有 %d 个国内版账号未签到" % (done, total, left)
+    elif pending:
+        state, detail = "pending", "今日 %d 个国内版账号都还没签到" % total
+    else:
+        state = "unknown"
+        detail = "签到状态待刷新（点击「领取全部福利」获取）"
+    return {"supported": True, "state": state, "detail": detail,
+            "checked_in_count": done, "total": total}
 
 
 def fetch_tasks_view(pool=None, realm=None, uid=None):
@@ -2469,12 +3040,23 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
         res = client.claim_checkin(account, realm="cn")
     except Exception as exc:                           # noqa: BLE001
         msg = _scrub(str(exc), 300)
+        _record_checkin_activity(account, False, detail=msg[:160])
         return {"ok": False, "logs": ["! 签到失败：%s" % msg],
                 "earned_credit": 0, "error": msg, "message": msg,
                 "claimed": [], "credits": {"ok": False},
                 "next_available_at": None, "next_available_note": ""}
     name = _name_of(account)
     logs = []
+    # 账号面板的签到按钮此前不回写快照：签到卡片要等下一次权益刷新才更新
+    try:
+        store_checkin_result(account, res)
+    except Exception:
+        pass
+    if not res.get("already"):
+        _record_checkin_activity(
+            account, bool(res.get("ok")),
+            amount=int(res.get("earned_credit") or 0),
+            detail=str(res.get("message") or "")[:160])
     if res.get("already"):
         logs.append("✓ [%s] 今日已签到（积分 %s）"
                     % (name, res.get("credits")))
@@ -2628,7 +3210,10 @@ def run_batch_checkin(targets, gap=None, inter_gap=None, pacing=None,
 
 
 def run_batch_pro_claim(targets, gap=1.0, inter_gap=1.5):
-    """兼容 /tasks/travel：Trae 无福利包可领，动作=刷新权益/用量。"""
+    """兼容 /tasks/travel：Trae 没有可领取的「Pro 福利包」，动作 = 刷新权益/积分余额。
+
+    路由名与返回键保持不变（旧看板按钮还在调），文案改成如实描述它做了什么。
+    """
     targets = [a for a in (targets or []) if a is not None]
     result = run_task("usage_refresh", accounts=targets, trigger="manual")
     snapshots = result.get("accounts") or {}
@@ -2650,9 +3235,11 @@ def run_batch_pro_claim(targets, gap=1.0, inter_gap=1.5):
             "already_claimed": False,
         })
     refreshed = sum(1 for row in results if row["ok"])
-    msg = ("Trae 没有福利包领取：已刷新权益/用量（成功 %d / 共 %d）"
+    msg = ("权益/积分余额已刷新（成功 %d / 共 %d）"
            % (refreshed, len(results)))
     logs = list(result.get("logs") or [])
+    logs.append("Trae 没有可领取的 Pro 福利包：每日签到积分由「每日签到」任务领取，"
+                "限时活动需在官方客户端内参与")
     logs.append(msg)
     return {"ok": bool(result.get("ok")), "results": results, "msg": msg,
             "logs": logs, "accounts_count": len(targets)}

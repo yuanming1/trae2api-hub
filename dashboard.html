@@ -372,6 +372,14 @@ a:hover{text-decoration:underline}
 .insight-table tbody tr{transition:background .16s ease,transform .16s ease}
 .insight-table tbody tr:hover{background:var(--panel2);transform:translateX(2px)}
 .insight-table tbody tr:last-child td{border-bottom:none}
+.table-wrap .credit-composition-table{min-width:860px}
+.credit-table thead th,.credit-table tbody td{
+  text-align:right;
+  padding-inline:12px!important;
+}
+.credit-table .credit-cell-text{text-align:left;overflow-wrap:anywhere}
+.credit-table .credit-cell-center{text-align:center;white-space:nowrap}
+.credit-table tbody tr:hover{transform:none}
 .insight-detail{color:var(--dim);font-size:11px;max-width:420px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
 @keyframes insightRowIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
@@ -6200,6 +6208,16 @@ async function loadVmState(force){
   el.textContent = '检测中...';
   try{
     const r = await getJSON('/diag/vm' + (force ? '?force=1' : ''));
+    // 网关没给出结论（检测失败/旧进程）时如实显示「不可用」——
+    // 此前 !!undefined 被当成 false，于是一律渲染成「物理机」。
+    if(r.available === false || r.is_vm === null || r.is_vm === undefined){
+      el.innerHTML = '<span style="color:var(--dim)">不可用</span>';
+      const desc0 = document.getElementById("vmDesc");
+      if(desc0) desc0.textContent = '本机虚拟化检测（不可用）';
+      const ev0 = document.getElementById("vmEvidence");
+      if(ev0) ev0.textContent = r.note || '网关没有返回检测结果；重启网关后点「重新检测」。';
+      return;
+    }
     const isVm = !!r.is_vm;
     el.innerHTML = isVm
       ? '<span style="color:#e08b2b">虚拟机</span>' + (r.brand_cn ? ' · ' + esc(r.brand_cn) : '')
@@ -6223,7 +6241,7 @@ async function loadVmState(force){
           + (bi.percentage !== undefined && bi.percentage !== null ? ' · 评分 ' + bi.percentage : '')
           + (bi.vmTypeCode !== undefined && bi.vmTypeCode !== null ? ' · 类型码 ' + bi.vmTypeCode : ''));
       } else if(r.bridge_available === false){
-        lines.push('官方风控：桥不可用（本机未找到 runtime-info），以下为本机交叉校验');
+        lines.push('官方风控桥（runtime-info）未接入，以下为本机交叉校验');
       }
       (r.evidence || []).slice(0, 3).forEach(function(x){
         if(String(x).indexOf('单板计算机') !== 0) lines.push(String(x));
@@ -6322,6 +6340,13 @@ function copyText(text, btn){
   } else { fallback(); }
 }
 
+// 积分是两位小数的浮点（上游 total_balance）；整数就不带小数点
+function fmtCredits(v){
+  const n = Number(v);
+  if(!isFinite(n)) return String(v);
+  return String(Math.round(n * 100) / 100);
+}
+
 function renderGrowthTasks(r){
     const tasks = r.tasks || [];
     const sum = r.summary || {};
@@ -6330,23 +6355,51 @@ function renderGrowthTasks(r){
     // #25：退化账本是「未知」而不是 0 —— 显示 0 会让用户以为额度耗尽（issue 报告者正是被这点误导）。
     // 判据：后端 credits_unknown=True（单账号）或显式 energy=null；energy===0 才是真·归零，要照实显示 0。
     const unknownUids = Array.isArray(sum.credits_unknown_accounts) ? sum.credits_unknown_accounts : [];
-    const energyUnknown = (sum.credits_unknown === true) || (sum.energy === null);
-    const energy = energyUnknown ? null : (sum.energy || 0);
-    const tr = sum.travel || {};
+    const excludedRows = Array.isArray(sum.credits_excluded) ? sum.credits_excluded : [];
+    // 「不适用」= 国际版美元计费账号：上游没有积分余额这一项，要和「未知」分开说
+    const energyNa = (sum.energy === null) && !!sum.energy_inapplicable;
+    const energyUnknown = !energyNa && ((sum.credits_unknown === true) || (sum.energy === null));
+    const energy = (energyUnknown || energyNa) ? null : (sum.energy || 0);
+    // 第三张卡 = 今日签到状态（后端 checkin 视图）。Trae 没有「Pro 福利包」，
+    // 那是 Qoder 看板的遗留文案；旧逻辑在这里渲染的「待确认」永远不会变。
+    const hasSummary = Object.keys(sum).length > 0;
+    // dashboard.html 每次请求都从磁盘读，而 Python 改动要重启网关才生效：页面先于
+    // 网关更新时，/tasks 里没有 checkin 视图 —— 如实提示需重启，不冒充「不支持」。
+    const oldBackend = hasSummary && (sum.checkin === undefined
+                                      && sum.streak_today === undefined);
+    const ck = oldBackend ? {} : (sum.checkin || {});
 
-    // 全部账号（批量）视图：卡片改成合计口径，活动行已按活动聚合并标注每账号资格
+    // 全部账号（批量）视图：卡片改成合计口径，签到取最长连续、签到进度按账号数汇总
     const isAll = (sum.mode === 'all');
+    const naCount = excludedRows.filter(e => e && e.inapplicable).length;
+    const unknownCount = excludedRows.length ? (excludedRows.length - naCount) : unknownUids.length;
     const lblStk = document.getElementById('stkLabel');
     const lblNrg = document.getElementById('nrgLabel');
-    if(lblStk) lblStk.textContent = isAll ? '连续签到（批量视图）' : '连续签到天数';
+    if(lblStk){
+      lblStk.textContent = oldBackend ? '连续签到天数（需重启网关）'
+        : !ck.supported ? '连续签到天数（仅国内版）'
+        : (isAll ? '连续签到（批量视图，取最长）' : '连续签到天数');
+    }
     if(lblNrg){
-      // 合计视图必须点名「已排除 N 个未知账号」：否则用户拿这个合计去和账号卡片对账，会以为少算了
-      lblNrg.textContent = isAll
-        ? (unknownUids.length ? ('合计积分余额（已排除 ' + unknownUids.length + ' 个未知账号）') : '合计积分余额（全部账号）')
-        : (energyUnknown ? '积分额度余额（未知）' : '积分额度余额');
-      lblNrg.title = unknownUids.length
-        ? ('未知账号（账本退化响应，未并入合计、也不当作 0）：' + unknownUids.map(u => String(u).slice(0, 8)).join('、'))
-        : (energyUnknown ? (sum.energy_note || '余额未知（等待下次成功刷新）') : '');
+      // 合计视图必须点名「已排除 N 个账号」：否则用户拿这个合计去和账号卡片对账，会以为少算了
+      let label;
+      if(!isAll){
+        label = energyNa ? '积分额度余额（不适用）' : (energyUnknown ? '积分额度余额（未知）' : '积分额度余额');
+      } else if(!unknownCount && !naCount){
+        label = '合计积分余额（全部账号）';
+      } else if(naCount && !unknownCount){
+        label = '合计积分余额（已排除 ' + naCount + ' 个无积分余额账号）';
+      } else if(unknownCount && !naCount){
+        label = '合计积分余额（已排除 ' + unknownCount + ' 个未知账号）';
+      } else {
+        label = '合计积分余额（已排除 ' + unknownCount + ' 个未知账号，已排除 ' + naCount + ' 个无积分余额账号）';
+      }
+      lblNrg.textContent = label;
+      lblNrg.title = excludedRows.length
+        ? ('未并入合计、也不当作 0：' + excludedRows.map(e => String(e.uid || '').slice(0, 8) + '（' + (e.reason || '余额未知') + '）').join('；'))
+        : (unknownUids.length
+          ? ('未知账号（账本退化响应，未并入合计、也不当作 0）：' + unknownUids.map(u => String(u).slice(0, 8)).join('、'))
+          : (energyUnknown ? (sum.energy_note || '余额未知（等待下次成功刷新）') : ''));
     }
     renderCodePanel(sum);
 
@@ -6359,32 +6412,76 @@ function renderGrowthTasks(r){
     }
 
     const elStk = document.getElementById("stkDays");
-    if(elStk) elStk.textContent = streak + ' 天';
+    if(elStk){
+      if(oldBackend){
+        elStk.innerHTML = '<span style="color:var(--warn)">需重启网关</span>';
+        elStk.title = '当前网关进程版本较旧，重启后显示连续签到天数';
+      } else if(!ck.supported){
+        elStk.textContent = '—';
+        elStk.title = '国际版没有每日签到接口';
+      } else {
+        elStk.textContent = streak + ' 天';
+        elStk.title = !sum.streak_alive ? '还没有连续签到记录，今天签到后开始计算'
+          : (sum.streak_today === false ? '已连续签到到昨天，今天还没签'
+             : (sum.streak_end ? ('最近签到：' + sum.streak_end) : ''));
+      }
+    }
     const elNrg = document.getElementById("nrgBalance");
     if(elNrg){
-      if(energyUnknown){
+      if(energyNa){
+        elNrg.innerHTML = '<span style="color:var(--dim);font-size:16px" title="'
+          + esc(sum.energy_note || '') + '">不适用</span>';
+      } else if(energyUnknown){
         elNrg.innerHTML = '<span style="color:var(--warn);font-size:16px" title="'
-          + esc(sum.energy_note || '余额未知（等待下次成功刷新）') + '">未知</span>';
+          + esc(oldBackend ? '当前网关进程版本较旧：重启网关后即可读到真实积分余额'
+                           : (sum.energy_note || '余额未知（等待下次成功刷新）'))
+          + '">未知</span>';
       } else {
-        elNrg.textContent = energy;   // 含 0：真·耗尽显示 0，与「未知」严格区分
+        elNrg.textContent = fmtCredits(energy);   // 含 0：真·耗尽显示 0，与「未知」严格区分
+        // 悬浮给出对账口径：已用 / 总额（usage_summary）与积分包个数
+        const ent = (sum.entitlement && sum.entitlement.ok) ? sum.entitlement : {};
+        const tip = [];
+        if(ent.total){
+          const used = (ent.consumed != null) ? ent.consumed : Math.max(0, ent.total - (ent.remain || 0));
+          tip.push('已用 ' + fmtCredits(used) + ' / ' + fmtCredits(ent.total));
+        }
+        if(sum.credit_packs_count){
+          tip.push(sum.credit_packs_count + ' 个福利积分包');
+        }
+        elNrg.title = tip.join(' · ');
       }
     }
 
     const elCat = document.getElementById("catState");
     const elCatDesc = document.getElementById("catDesc");
     if(elCat){
-      if(tr.state === 'arrived') {
-        elCat.innerHTML = '<span style="color:#26bb82">Pro 包可领取！</span>';
-        if(elCatDesc) elCatDesc.textContent = '领取奖励 +' + (tr.reward_credit || 1800) + ' 积分';
-      } else if(tr.daily_limit_reached) {
-        elCat.textContent = '已领取 / 活动结束';
-        if(elCatDesc) elCatDesc.textContent = '一次性福利，不可重复领取';
-      } else if(tr.state === 'traveling') {
-        elCat.innerHTML = '<span style="color:var(--accent)">处理中...</span>';
-        if(elCatDesc) elCatDesc.textContent = '稍后再来查看';
+      const show = (html, desc, title) => {
+        elCat.innerHTML = html;
+        if(elCatDesc) elCatDesc.textContent = desc;
+        elCat.title = title || '';
+      };
+      const GREEN = '<span style="color:#26bb82">', AMBER = '<span style="color:#e08b2b">',
+            DIM = '<span style="color:var(--dim)">', WARN = '<span style="color:var(--warn)">';
+      if(oldBackend){
+        show(WARN + '需重启网关</span>', '当前网关进程版本较旧，重启后显示今日签到状态');
+      } else if(ck.state === 'unsupported' || ck.supported === false){
+        show(DIM + '不支持</span>', '国际版没有每日签到接口');
+      } else if(ck.state === 'checked_in'){
+        show(GREEN + '今日已签到</span>',
+             ck.extra_credits ? ('今日 +' + ck.extra_credits + ' 积分已到账') : '今日签到积分已到账');
+      } else if(ck.state === 'all_done'){
+        show(GREEN + '今日已全部签到</span>', (ck.total || 0) + ' 个国内版账号今日都已签到');
+      } else if(ck.state === 'mixed'){
+        const left = Math.max(0, (ck.total || 0) - (ck.checked_in_count || 0));
+        show(AMBER + '已签 ' + (ck.checked_in_count || 0) + ' / ' + (ck.total || 0) + '</span>',
+             '还有 ' + left + ' 个国内版账号今日未签到，点击「领取全部福利」');
+      } else if(ck.state === 'pending'){
+        show(AMBER + '今日未签到</span>',
+             isAll ? (ck.detail || '') : '点击「领取全部福利」立即签到');
+      } else if(ck.state === 'disabled'){
+        show(DIM + '未开放</span>', ck.detail || '上游未对该账号开放每日签到');
       } else {
-        elCat.textContent = '待确认';
-        if(elCatDesc) elCatDesc.textContent = '点击「领取福利包」检查资格';
+        show(WARN + '待刷新</span>', ck.detail || '点击「领取全部福利」获取签到状态');
       }
     }
 
@@ -6576,61 +6673,96 @@ function renderFullPrice(fp){
 }
 // issue #141：额度构成（套餐内 / 资源包 / SOTA / 共享池）+ 端点自动探测
 var CREDITS_COMP_SIG = null;
+const CREDIT_EXPIRY_DATE = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit"
+});
 function compSum(list, kind){
   return (list || []).filter(b => (b.kind || "") === kind)
     .reduce((s, b) => s + Number(b.remain || 0), 0);
 }
-function compExpiry(list){
-  const ts = (list || []).map(b => Number(b.expires_at || 0)).filter(x => x > 0);
-  if(!ts.length) return "";
-  const soon = Math.min.apply(null, ts);
-  const d = new Date(soon * 1000);
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-"
-    + String(d.getDate()).padStart(2, "0");
+function creditExpiryDate(epoch){
+  const date = new Date(Number(epoch) * 1000);
+  return Number(epoch) > 0 && Number.isFinite(date.getTime()) ? CREDIT_EXPIRY_DATE.format(date) : "—";
 }
-async function loadCreditsComposition(force){
+function renderCreditsComposition(summary, grants){
   const box = document.getElementById("creditCompWrap");
   if(!box) return;
-  let d = null;
-  try{ d = await getJSON("/credits/summary"); }catch(e){ d = null; }
-  if(!d || !d.accounts || !d.accounts.length){
+  if(!summary?.accounts?.length){
+    CREDITS_COMP_SIG = null;
     box.innerHTML = '<div class="stat-empty">还没有可用的账号</div>';
     return;
   }
-  const sig = JSON.stringify(d.accounts.map(a => [a.uid, a.credits_remain,
-    (a.composition || []).map(b => [b.kind, b.remain, b.size, b.expires_at])]));
-  if(!force && sig === CREDITS_COMP_SIG) return;
-  CREDITS_COMP_SIG = sig;
-  const rows = d.accounts.map(a => {
+  const now = Date.now() / 1000;
+  const accountKeys = new Set(summary.accounts.map(a => a.realm + ":" + a.uid));
+  const expiryByAccount = new Map();
+  for(const pack of grants?.rows || []){
+    const expiry = Number(pack.expires_at);
+    const cents = Math.round(Number(pack.remain) * 100);
+    const key = pack.realm + ":" + pack.uid;
+    if(!accountKeys.has(key) || !Number.isSafeInteger(cents) || cents <= 0 || !(expiry > now)) continue;
+    const day = creditExpiryDate(expiry);
+    if(day === "—") continue;
+    const next = expiryByAccount.get(key);
+    if(!next || day < next.day){
+      expiryByAccount.set(key, {day, cents});
+    }else if(day === next.day){
+      next.cents += cents;
+    }
+  }
+  let earliestDay = "";
+  let earliestCents = 0;
+  for(const {day, cents} of expiryByAccount.values()){
+    if(!earliestDay || day < earliestDay){
+      earliestDay = day;
+      earliestCents = cents;
+    }else if(day === earliestDay){
+      earliestCents += cents;
+    }
+  }
+  const formatAmount = cents => (cents / 100).toLocaleString("en-US", {
+    minimumFractionDigits: 2, maximumFractionDigits: 2
+  });
+  const rows = summary.accounts.map(a => {
     const comp = a.composition || [];
     const plan = compSum(comp, "plan");
     const pack = compSum(comp, "pack");
     const sota = compSum(comp, "sota");
     const shared = compSum(comp, "shared");
-    const exp = compExpiry(comp);
+    const expiry = expiryByAccount.get(a.realm + ":" + a.uid);
     const src = (a.source || "").replace(/^https?:\/\//, "");
     const num = v => v ? fmt(Math.round(v)) : '<span style="color:var(--dim)">0</span>';
-    return '<tr><td>' + esc(a.nickname || a.uid || "") + '</td>'
-      + '<td style="text-align:center">' + esc(a.realm || "") + '</td>'
-      + '<td style="text-align:right">' + num(plan) + '</td>'
-      + '<td style="text-align:right">' + num(pack) + '</td>'
-      + '<td style="text-align:right">' + num(sota) + '</td>'
-      + '<td style="text-align:right">' + (shared ? num(shared) : '<span style="color:var(--dim)">—</span>') + '</td>'
-      + '<td style="text-align:right"><b style="color:var(--accent2)">'
+    return '<tr><td class="credit-cell-text">' + esc(a.nickname || a.uid || "") + '</td>'
+      + '<td class="credit-cell-center">' + esc(a.realm || "") + '</td>'
+      + '<td>' + num(plan) + '</td>'
+      + '<td>' + num(pack) + '</td>'
+      + '<td>' + num(sota) + '</td>'
+      + '<td>' + (shared ? num(shared) : '<span style="color:var(--dim)">—</span>') + '</td>'
+      + '<td><b style="color:var(--accent2)">'
         + fmt(Math.round(a.credits_remain_effective || a.credits_remain || 0)) + '</b></td>'
-      + '<td style="color:var(--dim)">' + (exp ? esc(exp) : "—") + '</td>'
-      + '<td style="color:var(--dim);font-size:11px">' + (src ? esc(src) : "未探测") + '</td></tr>';
+      + '<td class="credit-cell-center" style="color:var(--dim)">' + (grants ? expiry?.day || "—" : "未获取") + '</td>'
+      + '<td><b class="account-quota-warning">'
+        + (expiry ? formatAmount(expiry.cents) : "—") + '</b></td>'
+      + '<td class="credit-cell-text" style="color:var(--dim);font-size:11px">' + (src ? esc(src) : "未探测") + '</td></tr>';
   }).join("");
+  if(rows === CREDITS_COMP_SIG) return;
+  CREDITS_COMP_SIG = rows;
+  const expirySummary = earliestDay
+    ? '<div style="margin:0 0 8px"><span>最早到期</span> ' + earliestDay
+      + ' · <b class="account-quota-warning">' + formatAmount(earliestCents) + '</b> <span>积分将到期</span></div>'
+    : "";
   box.innerHTML = '<div class="stat-panel-sub" style="margin:0 0 8px">'
     + '按「官方返回的额度容器」拆开：<b>套餐内</b>（userQuota/plan）/ <b>资源包</b>（addOnQuota/packages）/ '
     + '<b>SOTA 专属</b> / <b>共享池</b>（组织级）。来源端点一栏是本次取数实际用的 URL —— '
     + 'INTL 与 CN 不是同一套，网关会自动探测并记住。'
     + ' <button class="sec" style="font-size:11px;padding:2px 8px" onclick="probeCredits(this)">自动探测</button></div>'
-    + '<div class="table-wrap"><table class="insight-table"><thead><tr>'
-    + '<th>账号</th><th style="text-align:center">区域</th>'
-    + '<th style="text-align:right">套餐内</th><th style="text-align:right">资源包</th>'
-    + '<th style="text-align:right">SOTA</th><th style="text-align:right">共享池</th>'
-    + '<th style="text-align:right">剩余</th><th>最近到期</th><th>来源端点</th>'
+    + expirySummary
+    + '<div class="table-wrap"><table class="insight-table credit-table credit-composition-table"><thead><tr>'
+    + '<th scope="col" class="credit-cell-text">账号</th><th scope="col" class="credit-cell-center">区域</th>'
+    + '<th scope="col">套餐内</th><th scope="col">资源包</th>'
+    + '<th scope="col">SOTA</th><th scope="col">共享池</th>'
+    + '<th scope="col">剩余</th><th scope="col" class="credit-cell-center" title="按还有余额且未到期的积分包计算">最近到期</th>'
+    + '<th scope="col" title="最近到期日当天到期的剩余积分合计">将到期积分</th>'
+    + '<th scope="col" class="credit-cell-text">来源端点</th>'
     + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 async function probeCredits(btn){
@@ -6661,7 +6793,7 @@ async function probeCredits(btn){
       const summary = Object.keys(codes).map(k => k + "×" + codes[k]).join(" ");
       toast("没有端点返回可识别的额度字段（候选结果：" + (summary || "无") + "），见网关日志", "warn");
     }
-    await loadCreditsComposition(true);
+    await loadInsights();
   }catch(e){
     const msg = String((e && e.message) || e);
     if(e && e.name === "AbortError"){
@@ -6813,12 +6945,13 @@ async function loadInsights(showToast){
   const btn = document.getElementById("btnInsightRefresh");
   if(btn){ btn.disabled = true; btn.classList.add("spin"); }
   try{
-    const [usage, pricing, grants, remain, activity] = await Promise.all([
+    const [usage, pricing, grants, remain, activity, credits] = await Promise.all([
       getJSON("/usage").catch(() => ({})),
       getJSON("/pricing").catch(() => ({})),
-      getJSON("/accounts/credits/grants").catch(() => ({})),
+      getJSON("/accounts/credits/grants").catch(() => null),
       getJSON("/usage/remaining").catch(() => ({})),
       getJSON("/accounts/activity?limit=100").catch(() => ({})),
+      getJSON("/credits/summary").catch(() => null),
     ]);
     const cost = usage && usage.cost_usd != null ? usage.cost_usd : null;
     const unpriced = (pricing && pricing.unpriced) || [];
@@ -6827,15 +6960,19 @@ async function loadInsights(showToast){
     INSIGHT_GRANTS = (grants && grants.rows) || [];
     INSIGHT_REMAIN = (remain && remain.rows) || [];
     INSIGHT_ACTIVITY = (activity && activity.rows) || [];
+    renderCreditsComposition(credits, grants);
     const asum = (activity && activity.summary) || {};
-    const days = INSIGHT_REMAIN.filter(r => r.days_left != null).map(r => r.days_left);
-    const minDays = days.length ? Math.min.apply(null, days) : null;
-    const tightest = INSIGHT_REMAIN.filter(r => r.days_left === minDays)[0];
+    const activityTotal = (asum.ok || 0) + (asum.failed || 0);
+    const activityRate = activityTotal ? (asum.ok || 0) / activityTotal : null;
+    const tightest = INSIGHT_REMAIN.reduce((best, row) =>
+      Number.isFinite(row.days_left) && (!best || row.days_left < best.days_left) ? row : best, null);
+    const minDays = tightest ? tightest.days_left : null;
 
     // issue #98：5 秒轮询时数据没变就不重绘（否则数字滚动/进度条每 5 秒重播）
     const _sig = JSON.stringify([cost, unpriced.length, gs.count, gs.remain, gs.size,
       minDays, asum.ok, asum.failed, asum.earned_credits,
-      INSIGHT_GRANTS.length, INSIGHT_REMAIN.length, INSIGHT_ACTIVITY.length]);
+      INSIGHT_GRANTS.slice(0, 50).map(r => [r.account, r.name, r.size, r.remain, r.used, r.expires_at]),
+      INSIGHT_REMAIN, INSIGHT_ACTIVITY.length]);
     const _animate = !!showToast || INSIGHT_ANIMATE;
     if(_sig === INSIGHT_SIG){
       if(showToast) toast('用量洞察已刷新', 'ok');
@@ -6856,7 +6993,7 @@ async function loadInsights(showToast){
         sub: "剩余 " + fmt(gs.remain) + " / 面额 " + fmt(gs.size) })
       + _insightCard({ icon: INSIGHT_ICONS.days, id: "insDays", bar: "insDaysBar",
         label: "最快耗尽账号（24h 外推）",
-        tip: "按近 24 小时消耗线性外推，仅供参考",
+        tip: "用当前积分余额除以日消耗速率。速率来自近 24 小时的请求积分，或由近期权益刷新记录折算。",
         sub: tightest ? esc(tightest.account || "") : "暂无可用速率样本" })
       + _insightCard({ icon: INSIGHT_ICONS.activity, id: "insAct", bar: "insActBar",
         label: "签到 / 领取成功率（30 天）",
@@ -6870,15 +7007,13 @@ async function loadInsights(showToast){
     };
     _insNum("insCost", cost, v => v == null ? "—" : _usd(v));
     _insNum("insGrants", gs.count || 0, v => fmt(Math.round(v)));
-    _insNum("insDays", minDays, v => v == null ? "—" : (Number(v).toFixed(1) + " 天"));
-    _insNum("insAct", (asum.ok || 0) + (asum.failed || 0) ? (asum.ok || 0) : 0,
-      v => fmt(Math.round(v)));
+    _insNum("insDays", minDays, _formatDaysLeft);
+    _insNum("insAct", activityRate, v => v == null ? "—" : (v * 100).toFixed(1).replace(/\.0$/, "") + "%");
 
     _bar("insCostBar", pricedTotal ? Math.max(0.05, 1 - unpriced.length / pricedTotal) : 0);
     _bar("insGrantsBar", gs.size ? Math.min(1, (gs.remain || 0) / gs.size) : 0);
     _bar("insDaysBar", minDays == null ? 0 : Math.min(1, minDays / 30));
-    _bar("insActBar", (asum.ok || 0) + (asum.failed || 0)
-      ? (asum.ok || 0) / ((asum.ok || 0) + (asum.failed || 0)) : 0);
+    _bar("insActBar", activityRate);
 
     renderGrants();
     renderRemaining();
@@ -6925,20 +7060,27 @@ function renderGrants(){
   if(hint) hint.textContent = INSIGHT_GRANTS.length ? ("（" + INSIGHT_GRANTS.length + " 条）") : "";
   if(!box) return;
   if(!INSIGHT_GRANTS.length){
-    box.innerHTML = _empty("暂无积分包数据——先去「签到与福利中心」刷新一次积分。");
+    box.innerHTML = _empty("暂无积分包数据——刷新权益后，这里会列出各账号的福利积分包。");
     return;
   }
-  box.innerHTML = '<table class="insight-table"><thead><tr><th style="width:110px">账号</th><th>名称</th>'
-    + '<th style="text-align:right;width:90px">面额</th>'
-    + '<th style="text-align:right;width:90px">剩余</th>'
-    + '<th style="text-align:right;width:90px">已用</th></tr></thead><tbody>'
+  box.innerHTML = '<table class="insight-table credit-table"><thead><tr>'
+    + '<th scope="col" class="credit-cell-text">账号</th><th scope="col" class="credit-cell-text">名称</th>'
+    + '<th scope="col" style="width:90px">面额</th><th scope="col" style="width:90px">剩余</th>'
+    + '<th scope="col" style="width:90px">已用</th><th scope="col" class="credit-cell-center">到期日</th></tr></thead><tbody>'
     + INSIGHT_GRANTS.slice(0, 50).map((r, i) =>
-        '<tr' + _stagger(i) + '><td>' + esc(r.account || "") + '</td>'
-        + '<td>' + esc(r.name || "") + '</td>'
-        + '<td style="text-align:right">' + fmt(r.size) + '</td>'
-        + '<td style="text-align:right">' + fmt(r.remain) + '</td>'
-        + '<td style="text-align:right">' + fmt(r.used) + '</td></tr>').join("")
+        '<tr' + _stagger(i) + '><td class="credit-cell-text">' + esc(r.account || "") + '</td>'
+        + '<td class="credit-cell-text">' + esc(r.name || "") + '</td>'
+        + '<td>' + fmt(r.size) + '</td>'
+        + '<td>' + fmt(r.remain) + '</td>'
+        + '<td>' + fmt(r.used) + '</td>'
+        + '<td class="credit-cell-center">' + creditExpiryDate(r.expires_at) + '</td></tr>').join("")
     + '</tbody></table>';
+}
+
+function _formatDaysLeft(days){
+  if(days == null) return "—";
+  if(days > 0 && days < 0.05) return "< 0.1 天";
+  return days.toFixed(1) + " 天";
 }
 
 function renderRemaining(){
@@ -6952,7 +7094,7 @@ function renderRemaining(){
   }
   box.innerHTML = '<table class="insight-table"><thead><tr><th style="width:130px">账号</th>'
     + '<th style="text-align:right;width:100px">剩余积分</th>'
-    + '<th style="text-align:right;width:110px">24h 消耗</th>'
+    + '<th style="text-align:right;width:110px">日消耗积分</th>'
     + '<th style="text-align:right;width:110px">24h tokens</th>'
     + '<th style="text-align:right;width:110px">预计可用</th></tr></thead><tbody>'
     + INSIGHT_REMAIN.map((r, i) =>
@@ -6962,7 +7104,7 @@ function renderRemaining(){
         + '<td style="text-align:right">' + fmt(r.used_24h_tokens) + '</td>'
         + '<td style="text-align:right">' + (r.days_left == null
             ? '<span style="color:var(--dim)">—</span>'
-            : (r.days_left + " 天")) + '</td></tr>').join("")
+            : esc(_formatDaysLeft(r.days_left))) + '</td></tr>').join("")
     + '</tbody></table>';
 }async function loadSchedulerStatus(){
   try{
@@ -7322,16 +7464,19 @@ function teamBadge(a){
     + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>'
     + '企业' + (a.orgLabel ? (" · " + esc(a.orgLabel)) : "") + '</span>';
 }
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate）
-// 今日是否已签到（服务端 public() 的 checkedInToday / lastCheckinDate）
+// 账号行使用与福利中心相同的后端签到状态。
 function checkinBadge(a){
-  if(a && a.checkedInToday){
-    return '<span class="ck-badge done" title="今日已签到'
-      + (a.lastCheckinDate ? ("（" + esc(a.lastCheckinDate) + "）") : "") + '">'
+  if(!a || a.realm !== 'cn') return '';
+  if(a.checkinState === 'checked_in'){
+    return '<span class="ck-badge done" title="今日已签到">'
       + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>'
       + '今日已签到</span>';
   }
-  return '<span class="ck-badge pending" title="今日尚未签到"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>今日未签到</span>';
+  if(a.checkinState === 'pending'){
+    return '<span class="ck-badge pending" title="今日尚未签到"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>今日未签到</span>';
+  }
+  if(a.checkinState === 'disabled') return '<span class="ck-badge">未开放</span>';
+  return '<span class="ck-badge">待刷新</span>';
 }
 
 // 最近一次积分变化：正=进账（签到 +100），负=消耗
@@ -8391,7 +8536,8 @@ async function doImportRefreshToken(btn){
   }
 }
 
-// 「领取全部福利」：每日签到/活动（含券类）+ Pro 福利包，一次点完（均幂等）
+// 「领取全部福利」：每日签到积分 + 一轮维护任务 + 权益/积分余额刷新，一次点完（均幂等）。
+// Trae 没有可单独领取的「Pro 福利包」（Qoder 看板的遗留说法）；/tasks/travel 实际做的是刷新权益。
 async function runGrowthTasks(btn){
   btn.disabled = true;
   const oldText = btn.textContent;
@@ -8399,7 +8545,7 @@ async function runGrowthTasks(btn){
   const logBox = document.getElementById("taskLogBox");
   if(logBox){
     logBox.style.display = 'block';
-    logBox.innerHTML = '<div style="color:var(--accent)">[福利] 正在领取全部福利（每日签到 + 限时活动 + Pro 福利包）...</div>';
+    logBox.innerHTML = '<div style="color:var(--accent)">[福利] 正在领取：每日签到积分 + 维护任务 + 权益/积分余额刷新...</div>';
   }
   try{
     const payload = {};
@@ -8407,21 +8553,27 @@ async function runGrowthTasks(btn){
       payload.uid = CURRENT_GROWTH_UID;
     }
     const r = await postJSON("/tasks/run", payload);
-    const logs = (r.logs || []).slice();
+    const logs = (r.logs || []).map(l => String(l));
     let proMsg = '';
     try{
       const t = await postJSON("/tasks/travel", payload);
       if(t && t.msg) proMsg = t.msg;
-      logs.push('--- Pro 福利包 ---');
+      logs.push('--- 权益 / 积分余额 ---');
       (t.logs || []).forEach(l => logs.push(l));
-    }catch(e2){ logs.push('Pro 福利包领取跳过: ' + (e2 && e2.message)); }
+    }catch(e2){ logs.push('权益 / 积分余额刷新跳过: ' + (e2 && e2.message)); }
     if(logBox){
       logBox.innerHTML = logs.map(l => '<div>' + esc(l) + '</div>').join('');
       logBox.scrollTop = logBox.scrollHeight;
     }
     await Promise.all([loadAccounts(), loadGrowthTasks({force:true})]);
-    const sumC = r.credit_added != null ? ('，活动新增 +' + r.credit_added + ' 积分') : '';
-    toast("全部福利领取完成" + sumC + (proMsg ? ('；Pro: ' + proMsg.slice(0, 60)) : '') + "！");
+    // 如实转述：到账了多少、是不是本来就签过、有没有失败 —— 不把「接口 200」说成「领到了」
+    const added = Number(r.credit_added) || 0;
+    const already = logs.some(l => l.indexOf('今日已签到') >= 0);
+    const failed = logs.some(l => l.indexOf('签到失败') >= 0 || l.indexOf('签到未生效') >= 0);
+    const sumC = added > 0 ? ('，签到到账 +' + added + ' 积分')
+               : failed ? '，有账号签到未成功，详见下方日志'
+               : already ? '，今日已签到' : '';
+    toast("全部福利领取完成" + sumC + (proMsg ? ('；' + proMsg) : '') + "！");
   }catch(e){
     if(logBox) logBox.innerHTML += '<div style="color:var(--warn)">执行出错: ' + esc(e.message) + '</div>';
     toast("任务执行失败: " + e.message, "bad");
@@ -8431,6 +8583,7 @@ async function runGrowthTasks(btn){
   }
 }
 
+// 「仅刷新权益余额」：对应 /tasks/travel —— 重新拉取权益与积分余额（没有可领的 Pro 福利包）
 async function triggerCatTravel(btn){
   if(btn){ btn.disabled = true; btn.textContent = '领取中...'; }
   try{
@@ -8439,12 +8592,12 @@ async function triggerCatTravel(btn){
       payload.uid = CURRENT_GROWTH_UID;
     }
     const r = await postJSON("/tasks/travel", payload);
-    toast(r.msg || (r.ok ? "福利包领取完成" : "操作失败"), r.ok ? "ok" : "warn");
+    toast(r.msg || (r.ok ? "权益/积分余额已刷新" : "操作失败"), r.ok ? "ok" : "warn");
     await Promise.all([loadAccounts(), loadGrowthTasks({force:true})]);
   }catch(e){
-    toast("福利包领取失败: " + e.message, "bad");
+    toast("权益/余额刷新失败: " + e.message, "bad");
   }finally{
-    if(btn){ btn.disabled = false; btn.textContent = '领取福利包'; }
+    if(btn){ btn.disabled = false; btn.textContent = '刷新权益余额'; }
   }
 }
 
@@ -8929,7 +9082,10 @@ async function startDashboard(){
     setInterval(refresh, 5000),
     setInterval(loadSchedulerStatus, 30000),
     setInterval(() => { if(currentMainTab === 'analytics') loadInsights(); }, 30000),
-    setInterval(loadAccounts, 15000),
+    setInterval(() => {
+      loadAccounts();
+      if(currentMainTab === 'accounts' && !document.hidden) loadGrowthTasks();
+    }, 15000),
   ];
 }
 
@@ -9440,7 +9596,7 @@ async function saveApiKeys(btn){
    量纲：credits 类护栏的单位是**积分点数**（实测账号区间 0~1100），不是 token 量级。 */
 var LIMIT_FIELDS = [
   { key: 'reserve_credits', label: '保留积分（余额地板）', unit: '积分点数', step: 10,
-    hint: '账号余额 ≤ 该值时暂停接单，避免余额用尽后触发上游短信提醒。单位是积分点数（实测账号区间 0~1100），不是 token —— 照 token 量级填会永远拦不到任何账号。' },
+    hint: '最近一次权益快照显示账号剩余积分 ≤ 该值时，暂停向该账号派发模型请求。余额未知时照常派发。0 = 关闭。' },
   { key: 'daily_token_limit', label: '每日 Token 限额', unit: 'token', step: 1000000,
     hint: '该账号当日累计 token 达到该值后暂停接单，请求自动切到其他账号；本地时间 0 点后恢复。单位是 token。' },
   { key: 'daily_credit_limit', label: '每日积分限额', unit: '积分点数', step: 50,
@@ -9448,7 +9604,7 @@ var LIMIT_FIELDS = [
   { key: 'model_daily_token_limit', label: '单模型每日 Token 限额', unit: 'token', step: 1000000,
     hint: '同一账号对同一个模型的当日 token 用量达到该值后，只暂停该模型的接单，其余模型照常。单位是 token。' },
   { key: 'expiring_window_days', label: '临期优先窗口', unit: '天', step: 1,
-    hint: '余额将在该天数内到期的账号优先派发（0 = 关闭该偏好）。这是调度偏好，不是拦截护栏。' },
+    hint: '新派发优先选择在该天数内有积分余额到期的可用账号。已绑定的会话沿用可用的原账号。0 = 关闭优先。' },
 ];
 var LIMIT_SCOPES = [
   { scope: 'global', prefix: '全局默认' },
@@ -10899,7 +11055,6 @@ async function loadAnalytics(force){
   try{ renderFullPrice(statData && statData.full_price); }
   catch(e){ /* 全价请求卡失败不影响主看板 */ }
   try{ loadCreditUsage(!!force); }catch(e){ /* 官方积分消耗失败不影响主看板 */ }
-  try{ loadCreditsComposition(false); }catch(e){ /* 额度构成失败不影响主看板 */ }
 }
 
 function renderStats(d){
