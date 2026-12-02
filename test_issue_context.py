@@ -218,15 +218,41 @@ class TempSettings(unittest.TestCase):
             import trae_catalog
         except Exception:
             self.skipTest("trae_catalog 不可用")
-        if not trae_catalog.models_for_realm("intl"):
+        models = trae_catalog.models_for_realm("intl")
+        if not models:
             self.skipTest("目录快照为空")
+        # 不钉死具体模型：目录随上游刷新（Claude 系列曾整体下架），
+        # 从真实目录里找一对「别名 -> 真名」且别名经目录能解析回真名的组合。
+        # 下面调用都不传 realm，所以还要求这对在 realm=None（先 CN 后 INTL
+        # 的跨区解析）下也成立，否则像 Seed-2.1-Turbo 会漂到 CN 的 Doubao 模型。
+        def resolves_to(name, target):
+            return (S._resolve_model_name(name, "intl") == target
+                    and S._resolve_model_name(name, None) == target)
+        pair = None
+        for entry in models:
+            canonical = entry.get("upstream_key") or entry.get("name")
+            for alias in entry.get("aliases") or ():
+                if (alias and canonical and alias != canonical
+                        and resolves_to(alias, canonical)
+                        and resolves_to(canonical, canonical)):
+                    pair = (alias, canonical)
+                    break
+            if pair:
+                break
+        if not pair:
+            self.skipTest("目录快照里没有可用的别名/真名组合")
+        alias, canonical = pair
         meta = {"context_window_max": 1000000}
-        S.set_model_context(self.dir, "Claude-Opus-4.7", "1M", meta=meta)
+        # 以别名写入，按真名读取（面板回显真名）
+        S.set_model_context(self.dir, alias, "1M", meta=meta)
+        self.assertEqual(S.get_model_context(self.dir, canonical), "1M")
         self.assertEqual(
-            S.get_model_context(self.dir, "aws_claude_4.7_opus"), "1M")
-        self.assertEqual(
-            S.model_context_tokens(self.dir, "aws_claude_4.7_opus", meta=meta),
+            S.model_context_tokens(self.dir, canonical, meta=meta),
             1000000)
+        # 反向：写真名、读别名，也要落到同一条覆盖
+        S.set_model_context(self.dir, canonical, "512K", meta=meta)
+        self.assertEqual(S.get_model_context(self.dir, alias), "512K")
+        self.assertEqual(len(S.model_context(self.dir)), 1)
 
     # -- 持久化 / 安全性 --------------------------------------------------
     def test_persisted_to_settings_json(self):

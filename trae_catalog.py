@@ -19,8 +19,7 @@ trae_catalog_intl.json / trae_catalog_cn.json 由 _refresh_catalog.py 从本机
 code_review_summary / refactor / solo_agent。
 "chat 面"按 CHAT_GROUPS_PRIORITY 逐组合并去重：
 
-    国际版 10 个（chat_v3 / builder_v3 / builder 三组同集）
-    国内版 20 个（chat_v3）
+    各区数量以当前快照为准。
 
 模型对象里**全是上游真字段**，本模块不造：
     name（上游 model_name）/ display_name / model_type / multimodal /
@@ -518,7 +517,7 @@ def all_models(realm):
 
 
 def models_for_realm(realm):
-    """该区 **chat 面** 条目（/v1/models 用）：国际版 10 / 国内版 20（实测）。"""
+    """该区 **chat 面** 条目（/v1/models 用）。"""
     return [m for m in all_models(realm) if m.get("chat")]
 
 
@@ -1134,21 +1133,22 @@ def selftest(verbose=True):
         print("-" * 72)
         print("独占: intl=%d cn=%d" % (len(_exclusive("intl")), len(_exclusive("cn"))))
 
-    check("INTL chat 面 = 10", len(intl) == 10, "实际 %d" % len(intl))
+    intl_count = sum(bool(m.get("chat")) for m in load_snapshot("intl")["models"])
+    check("INTL chat 面覆盖快照", len(intl) == intl_count > 0, "实际 %d" % len(intl))
     check("CN chat 面 = 20", len(cn) == 20, "实际 %d" % len(cn))
-    check("resolve('Claude-Opus-4.7') -> aws_claude_4.7_opus",
-          resolve_upstream_key("Claude-Opus-4.7") == "aws_claude_4.7_opus",
-          resolve_upstream_key("Claude-Opus-4.7"))
+    check("resolve('GPT-6.2-Astra') -> gpt-6.2-astra",
+          resolve_upstream_key("GPT-6.2-Astra") == "gpt-6.2-astra",
+          resolve_upstream_key("GPT-6.2-Astra"))
     check("resolve 忽略大小写/标点",
-          resolve_upstream_key("claude-opus-4-7") == "aws_claude_4.7_opus",
-          resolve_upstream_key("claude-opus-4-7"))
+          resolve_upstream_key("gPt-6-2-aStRa") == "gpt-6.2-astra",
+          resolve_upstream_key("gPt-6-2-aStRa"))
     check("resolve 上游真名原样",
-          resolve_upstream_key("aws_claude_4.7_opus") == "aws_claude_4.7_opus")
+          resolve_upstream_key("gpt-6.2-astra") == "gpt-6.2-astra")
     check("resolve vendor/ 前缀",
-          resolve_upstream_key("trae/Claude-Opus-4.7") == "aws_claude_4.7_opus")
+          resolve_upstream_key("trae/GPT-6.2-Astra") == "gpt-6.2-astra")
     check("resolve ' (显示名)' 尾巴",
-          resolve_upstream_key("aws_claude_4.7_opus (Claude-Opus-4.7)")
-          == "aws_claude_4.7_opus")
+          resolve_upstream_key("gpt-6.2-astra (GPT-6.2-Astra)")
+          == "gpt-6.2-astra")
     check("CN resolve Kimi-K3", resolve_upstream_key("Kimi-K3", "cn") == "kimi-k3",
           resolve_upstream_key("Kimi-K3", "cn"))
     check("CN resolve DeepSeek-V4-Pro -> *-Official",
@@ -1173,41 +1173,43 @@ def selftest(verbose=True):
           resolve_upstream_key("mystery-model-9000") == "mystery-model-9000")
     check("空模型 -> auto", resolve_upstream_key("") == "auto")
 
-    entry = model_entry("Claude-Opus-4.7", realm="intl")
-    check("model_entry id = display_name", entry["id"] == "Claude-Opus-4.7", entry["id"])
-    check("model_entry upstream_key", entry["upstream_key"] == "aws_claude_4.7_opus")
+    entry = model_entry("GPT-6.2-Astra", realm="intl")
+    check("model_entry id = display_name", entry["id"] == "GPT-6.2-Astra", entry["id"])
+    check("model_entry upstream_key", entry["upstream_key"] == "gpt-6.2-astra")
     check("model_entry 不含货币价格", entry.get("price") is None)
     check("model_entry 有 aliases", len(entry["aliases"]) >= 2)
 
-    realm, _why = auto_realm_for_model("Claude-Opus-4.7", "cn")
-    check("auto_realm: Claude-Opus-4.7 -> intl", realm == "intl", str(realm))
-    realm2, _why2 = auto_realm_for_model("Kimi-K3", "intl")
-    check("auto_realm: Kimi-K3 -> cn", realm2 == "cn", str(realm2))
+    realm, _why = auto_realm_for_model("GPT-6.2-Astra", "cn")
+    check("auto_realm: GPT-6.2-Astra -> intl", realm == "intl", str(realm))
+    realm2, _why2 = auto_realm_for_model("GLM-5.3", "intl")
+    check("auto_realm: GLM-5.3 -> cn", realm2 == "cn", str(realm2))
     realm3, _why3 = auto_realm_for_model("minimax-m3", "cn")
     check("auto_realm: 双区同名 minimax-m3 不猜", realm3 is None, str(realm3))
 
     check("INTL 独占无 CN 模型",
           not (_exclusive("intl") & realm_keys("cn")),
           sorted(_exclusive("intl") & realm_keys("cn")))
-    check("CN 独占含 kimi-k3", "kimi-k3" in _exclusive("cn"))
-    check("INTL 独占含 aws_claude_4.7_opus",
-          "aws_claude_4.7_opus" in _exclusive("intl"))
-    check("key_realm_span('aws_claude_4.7_opus') == ('intl',)",
-          key_realm_span("aws_claude_4.7_opus") == ("intl",),
-          str(key_realm_span("aws_claude_4.7_opus")))
+    check("CN 独占含 glm-5.3", "glm-5.3" in _exclusive("cn"))
+    check("INTL 独占含 gpt-6.2-astra",
+          "gpt-6.2-astra" in _exclusive("intl"))
+    check("key_realm_span('gpt-6.2-astra') == ('intl',)",
+          key_realm_span("gpt-6.2-astra") == ("intl",),
+          str(key_realm_span("gpt-6.2-astra")))
 
     check("resolve 官方重名显示名仍可解析（先到先得）",
-          resolve_upstream_key("Gemini-2.5-Flash", "intl") in realm_keys("intl"),
-          resolve_upstream_key("Gemini-2.5-Flash", "intl"))
+          resolve_upstream_key("Gemini-3-Flash-Preview", "intl") == "gemini-3-flash-solo",
+          resolve_upstream_key("Gemini-3-Flash-Preview", "intl"))
 
     payload = catalog_payload("cn")
     check("catalog_payload cn 20 条", payload["count"] == 20, str(payload["count"]))
-    check("catalog_payload intl 10 条",
-          catalog_payload("intl")["count"] == 10)
+    intl_payload = catalog_payload("intl")
+    check("catalog_payload intl chat 条数与快照一致",
+          intl_payload["count"] == intl_count == len(intl_payload["data"]))
+    rows = payload["data"] + intl_payload["data"]
     check("catalog_payload 每条 id 都能 resolve 回 upstream_key",
           all(resolve_upstream_key(e["id"], e["realm"]) == e["upstream_key"]
-              for e in payload["data"]),
-          [e["id"] for e in payload["data"]
+              for e in rows),
+          [e["id"] for e in rows
            if resolve_upstream_key(e["id"], e["realm"]) != e["upstream_key"]])
 
     # --- available_models：动态 model_list 优先 / 失败回落快照 ---
@@ -1268,8 +1270,8 @@ def selftest(verbose=True):
     empty, empty_src = available_models(
         "intl", fetcher=lambda realm, account: [], refresh=True,
         with_source=True)
-    check("available_models 空清单也回落快照（intl 10）",
-          len(empty) == 10 and empty_src.startswith("snapshot:"), empty_src)
+    check("available_models 空清单也回落国际版快照",
+          len(empty) == intl_count and empty_src.startswith("snapshot:"), empty_src)
 
     unknown = model_entry("no-such-model", realm="cn")
     check("model_entry 未知模型 known=False 且不编造",
