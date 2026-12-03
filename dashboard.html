@@ -7225,7 +7225,19 @@ function renderRemaining(){
             ? '<span style="color:var(--dim)">—</span>'
             : esc(_formatDaysLeft(r.days_left))) + '</td></tr>').join("")
     + '</tbody></table>';
-}async function loadSchedulerStatus(){
+}
+
+// 签到一栏：服务端按北京时间签到日在窗口里随机抽时刻；旧后端（Qoder）没有这些字段时仍按 checkin_times 显示
+function _schedCheckinText(s){
+  if(!s || !s.checkin_ts) return (s && s.checkin_times) || '-';
+  const state = s.checkin_fired
+    ? ('已执行' + (s.checkin_ok ? '' : '，有失败，巡检会重试'))
+    : (s.checkin_passed ? '待补跑' : '待执行');
+  return (s.checkin_window_start || '?') + '~' + (s.checkin_window_end || '?')
+    + ' 随机（北京时间）· 今日 ' + (s.checkin_time || '-') + ' ' + state;
+}
+
+async function loadSchedulerStatus(){
   try{
     const s = await getJSON("/scheduler");
     const bar = document.getElementById("schedulerBar");
@@ -7243,8 +7255,11 @@ function renderRemaining(){
     if(txt) txt.textContent = s.enabled ? ('运行中 · ' + modeText) : '已暂停';
     if(times){
       // issue #70：把排程时刻与时区摆出来——容器跑 UTC 时一眼能看出对不上
-      times.textContent = '签到 ' + (s.checkin_times || '-')
-        + ' · 保活 ' + (s.keepalive_times || '-')
+      // 保活窗口按机器本地时区；签到窗口/时刻按北京时间（上游签到日界）
+      const keepalive = s.keepalive_times
+        || (s.hours || []).map(h => String(h).padStart(2, '0') + ':00').join('/');
+      times.textContent = '签到 ' + _schedCheckinText(s)
+        + ' · 保活 ' + (keepalive || '-')
         + (s.cron ? (' · cron ' + s.cron) : '')
         + ' · 时区 ' + (s.timezone || '-')
         + ' · 上次 ' + (s.last_run_time || '-')

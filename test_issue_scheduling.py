@@ -6,12 +6,16 @@
   · 保活/权益刷新沿用 0.2s 节流，同样可注入；
   · 调度器 09:00/21:00 加 0~25 分钟窗口抖动，clock/rng 可注入；
   · 抖动窗口跨重启保留、错过不补跑、异常不被吞成成功；
+  · 每日签到按北京时间签到日在 09:00~22:00 随机抽时刻：到点只跑签到、当天
+    只跑一次、重启不重掷、错过当天补跑、跨日不补；维护巡检时刻前不抢跑、
+    失败后兜底重试；窗口可用环境变量 / configure 调整；
   · 既有返回键/签名兼容；调度器不修改账号池的每号并发上限。
 
 运行：
     python -m unittest test_issue_scheduling -v
     python test_issue_scheduling.py
 """
+import calendar
 import json
 import os
 import shutil
@@ -32,6 +36,11 @@ import trae_tasks
 
 def local_epoch(year, month, day, hour, minute=0, second=0):
     return time.mktime((year, month, day, hour, minute, second, 0, 0, -1))
+
+
+def beijing_epoch(year, month, day, hour, minute=0, second=0):
+    """北京时间某时刻 -> epoch（与机器时区无关；调度器的签到日按北京日界）。"""
+    return calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0)) - 8 * 3600
 
 
 class FakeClock(object):
@@ -156,16 +165,21 @@ class Issue6TestBase(unittest.TestCase):
         return pacing, sleeps
 
     def make_scheduler(self, clock=None, ratio=0.5, jitter=1500.0,
-                       accounts=None, pacing=None):
+                       accounts=None, pacing=None, checkin_window=None):
+        """默认把随机签到窗口放到 23:00~24:00：下面的抖动测试时钟最晚到 21:17，
+        任何机器时区下签到都不会到点，旧断言只盯着维护巡检。"""
         clock = clock or FakeClock(local_epoch(2026, 11, 11, 8, 30, 0))
         pool = FakePool(accounts or [FakeAccount("acct-a")],
                         directory=os.path.join(self.tmp, "accounts"))
         os.makedirs(pool.dir, exist_ok=True)
         if pacing is None:
             pacing, _ = self.make_pacing(interval=10, jitter=5)
+        if checkin_window is None:
+            checkin_window = (23 * 3600, 24 * 3600)
         return trae_scheduler.Scheduler(
             pool, state_dir=self.tmp, clock=clock, rng=FakeRng(ratio),
-            schedule_jitter_seconds=jitter, checkin_pacing=pacing), clock, pool
+            schedule_jitter_seconds=jitter, checkin_pacing=pacing,
+            checkin_window=checkin_window), clock, pool
 
 
 class PacingConfigTests(Issue6TestBase):
@@ -646,6 +660,310 @@ class SchedulerJitterTests(Issue6TestBase):
             trae_scheduler.Scheduler.__init__))
         self.assertNotIn("max_inflight", inspect.getsource(
             trae_tasks.task_token_keepalive))
+
+
+class RandomCheckinScheduleTests(Issue6TestBase):
+    """每日签到：北京时间签到日内在窗口里随机抽一个时刻，到点只跑签到。"""
+    WINDOW = (9 * 3600, 22 * 3600)       # 默认 09:00~22:00
+
+    def make_random(self, clock=None, ratio=0.5):
+        return self.make_scheduler(
+            clock=clock or FakeClock(beijing_epoch(2026, 11, 11, 9)),
+            ratio=ratio, checkin_window=self.WINDOW)
+
+    def direct(self, clock, ratio=0.5, **kwargs):
+        """不带 checkin_window 参数：让环境变量 / 落盘状态的优先级生效。"""
+        pool = FakePool([FakeAccount("acct-a")],
+                        directory=os.path.join(self.tmp, "accounts"))
+        os.makedirs(pool.dir, exist_ok=True)
+        pacing, _ = self.make_pacing(interval=10, jitter=5)
+        return trae_scheduler.Scheduler(
+            pool, state_dir=self.tmp, clock=clock, rng=FakeRng(ratio),
+            schedule_jitter_seconds=1500.0, checkin_pacing=pacing, **kwargs)
+
+    def test_moment_drawn_inside_window_by_ratio(self):
+        scheduler, _, _ = self.make_random(ratio=0.5)
+        # 09:00 + 0.5 × 13h = 15:30 北京时间
+        self.assertEqual(scheduler.checkin_window, (32400.0, 79200.0))
+        self.assertEqual(scheduler.checkin_day, "2026-11-11")
+        self.assertEqual(scheduler.checkin_ts,
+                         beijing_epoch(2026, 11, 11, 15, 30))
+        self.assertEqual(scheduler.checkin_time, "15:30:00")
+        self.assertFalse(scheduler.checkin_fired)
+        self.assertFalse(scheduler.checkin_ok)
+        status = scheduler.status()
+        self.assertEqual(status["checkin_window_start"], "09:00")
+        self.assertEqual(status["checkin_window_end"], "22:00")
+        self.assertEqual(status["checkin_time"], "15:30:00")
+        self.assertEqual(status["checkin_ts"],
+                         beijing_epoch(2026, 11, 11, 15, 30))
+        self.assertFalse(status["checkin_passed"])
+        self.assertFalse(status["checkin_due"])
+        self.assertIn("09:00~22:00 北京时间随机时刻", status["mode"])
+        self.assertIn("抖动", status["mode"])
+        self.assertIn("国际版无每日签到", status["mode_intl"])
+        self.assertTrue(status["timezone"])
+
+    def test_ratio_zero_and_one_pin_window_ends(self):
+        low, _, _ = self.make_random(ratio=0.0)
+        self.assertEqual(low.checkin_time, "09:00:00")
+        # 首次运行会立刻落盘抽出的时刻；清掉状态，下一个调度器才会重新抽
+        os.remove(os.path.join(self.tmp, "scheduler.json"))
+        high, _, _ = self.make_random(ratio=1.0)
+        self.assertEqual(high.checkin_time, "22:00:00")
+
+    def test_moment_survives_restart_without_reroll(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        scheduler._save_state()
+        restarted, _, _ = self.make_random(clock=clock, ratio=0.9)
+        self.assertEqual(restarted.checkin_ts, scheduler.checkin_ts)
+        self.assertEqual(restarted.checkin_time, "15:30:00")
+        self.assertEqual(restarted.checkin_window, (32400.0, 79200.0))
+
+    def test_new_beijing_day_draws_new_moment_and_skips_yesterday(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        yesterday = scheduler.checkin_ts
+        scheduler._execute_cycle = mock.Mock()
+        # 进程跨过北京时间日界才回来：昨天没签的不补，为今天抽新时刻
+        clock.set(beijing_epoch(2026, 11, 12, 10))
+        self.assertFalse(scheduler._tick())
+        scheduler._execute_cycle.assert_not_called()
+        self.assertEqual(scheduler.checkin_day, "2026-11-12")
+        self.assertEqual(scheduler.checkin_ts,
+                         beijing_epoch(2026, 11, 12, 15, 30))
+        self.assertGreater(scheduler.checkin_ts, yesterday)
+
+    def test_fires_once_at_moment_and_marks_the_day(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        runs = []
+
+        def fake_run_all_tasks(accounts=None, trigger=None, codes=None,
+                               pacing=None):
+            runs.append((trigger, tuple(codes or ())))
+            return {"ok": True, "results": {
+                "daily_checkin": {"ok": True, "summary": "每日签到：新签 1"}}}
+
+        self.assertIsNone(scheduler.last_run_time)
+        with mock.patch.object(trae_tasks, "run_all_tasks",
+                               side_effect=fake_run_all_tasks):
+            clock.set(scheduler.checkin_ts)
+            self.assertTrue(scheduler._tick())
+            self.assertFalse(scheduler._tick())          # 当天只跑一次
+        self.assertEqual(runs, [("checkin", ("daily_checkin",))])
+        self.assertTrue(scheduler.checkin_fired)
+        self.assertTrue(scheduler.checkin_ok)
+        self.assertEqual(scheduler.last_checkin_summary, "随机签到：每日签到：新签 1")
+        self.assertIsNotNone(scheduler.last_checkin_time)
+        # 签到周期不改「上次巡检」：看板那格仍指维护巡检
+        self.assertIsNone(scheduler.last_run_time)
+        self.assertEqual(scheduler.history[-1]["kind"], "checkin")
+        status = scheduler.status()
+        self.assertTrue(status["checkin_fired"])
+        self.assertTrue(status["checkin_ok"])
+        self.assertFalse(status["checkin_due"])
+
+    def test_missed_moment_backfills_same_day_after_restart(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        scheduler._save_state()
+        clock.set(beijing_epoch(2026, 11, 11, 20))       # 15:30 时进程不在
+        restarted, _, _ = self.make_random(clock=clock, ratio=0.9)
+        self.assertEqual(restarted.checkin_time, "15:30:00")   # 重启不重掷
+        self.assertTrue(restarted._checkin_due())
+        restarted._execute_cycle = mock.Mock()
+        self.assertTrue(restarted._tick())
+        args, kwargs = restarted._execute_cycle.call_args
+        self.assertEqual(kwargs, {})
+        self.assertEqual(args[1], trae_scheduler.CYCLE_CHECKIN)
+        self.assertIn("15:30:00", args[0])
+        self.assertIn("补跑", args[0])
+
+    def test_disabled_scheduler_never_fires_checkin(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        scheduler.enabled = False
+        scheduler._execute_cycle = mock.Mock()
+        clock.set(scheduler.checkin_ts + 3600)
+        self.assertFalse(scheduler._tick())
+        scheduler._execute_cycle.assert_not_called()
+        # 重新启用后，错过的时刻当天仍会补跑（签到对上游整天有效）
+        clock.set(scheduler.checkin_ts + 7200)
+        scheduler.set_enabled(True)
+        scheduler._execute_cycle = mock.Mock()
+        self.assertTrue(scheduler._tick())
+        self.assertEqual(scheduler._execute_cycle.call_args.args[1],
+                         trae_scheduler.CYCLE_CHECKIN)
+
+    def test_maintenance_cycle_gates_checkin_on_random_moment(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        seen = []
+
+        def fake_run_all_tasks(accounts=None, trigger=None, codes=None,
+                               pacing=None):
+            seen.append(tuple(codes or ()))
+            return {"ok": True, "results": {
+                "daily_checkin": {"ok": True, "summary": "ok"}}}
+
+        maintenance = tuple(trae_tasks.TASK_ORDER[1:])
+        self.assertEqual(trae_tasks.TASK_ORDER[0], "daily_checkin")
+        with mock.patch.object(trae_tasks, "run_all_tasks",
+                               side_effect=fake_run_all_tasks):
+            # 时刻之前：维护巡检不抢跑签到
+            scheduler._run_cycle("before", trae_scheduler.CYCLE_HOUR)
+            self.assertEqual(seen[-1], maintenance)
+            self.assertFalse(scheduler.checkin_fired)
+            # 时刻之后且本日未成功：带上签到兜底
+            clock.set(beijing_epoch(2026, 11, 11, 16))
+            scheduler._run_cycle("after", trae_scheduler.CYCLE_HOUR)
+            self.assertEqual(seen[-1], tuple(trae_tasks.TASK_ORDER))
+            self.assertTrue(scheduler.checkin_fired)
+            self.assertTrue(scheduler.checkin_ok)
+            # 成功过之后：不再为一句「今日已签」重复付错峰等待
+            scheduler._run_cycle("again", trae_scheduler.CYCLE_HOUR)
+            self.assertEqual(seen[-1], maintenance)
+
+    def test_failed_random_checkin_is_retried_by_maintenance(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        clock.set(beijing_epoch(2026, 11, 11, 16))
+        failed = {"ok": False, "results": {
+            "daily_checkin": {"ok": False, "summary": "1 个失败"}}}
+        with mock.patch.object(trae_tasks, "run_all_tasks",
+                               return_value=failed):
+            scheduler._run_cycle("随机", trae_scheduler.CYCLE_CHECKIN)
+        self.assertTrue(scheduler.checkin_fired)
+        self.assertFalse(scheduler.checkin_ok)
+        self.assertEqual(scheduler.last_checkin_summary, "随机签到：1 个失败")
+        self.assertFalse(scheduler._checkin_due())           # 随机时刻当天不重复
+        self.assertTrue(scheduler._checkin_pending_today())  # 但维护巡检会重试
+        self.assertIn("daily_checkin",
+                      scheduler._cycle_codes(trae_scheduler.CYCLE_HOUR))
+
+    def test_checkin_cycle_only_runs_daily_checkin_and_keeps_maintenance_slot(self):
+        scheduler, _, _ = self.make_random(ratio=0.5)
+        slot = scheduler.next_run_ts
+        scheduler._calc_next_fire = mock.Mock()
+        seen = {}
+
+        def fake_run_all_tasks(accounts=None, trigger=None, codes=None,
+                               pacing=None):
+            seen["codes"] = codes
+            seen["trigger"] = trigger
+            return {"ok": True, "results": {}}
+
+        with mock.patch.object(trae_tasks, "run_all_tasks",
+                               side_effect=fake_run_all_tasks):
+            scheduler._run_cycle("随机签到时刻", trae_scheduler.CYCLE_CHECKIN)
+        self.assertEqual(seen["codes"], ("daily_checkin",))
+        self.assertEqual(seen["trigger"], "checkin")
+        # 签到周期不动维护窗口，否则刚到点的巡检会被挤成「错过」
+        scheduler._calc_next_fire.assert_not_called()
+        self.assertEqual(scheduler.next_run_ts, slot)
+        self.assertIsNotNone(scheduler.last_checkin_time)
+
+    def test_tick_prefers_maintenance_when_both_due(self):
+        scheduler, clock, _ = self.make_random(ratio=0.0)
+        scheduler._execute_cycle = mock.Mock()
+        clock.set(max(scheduler.next_run_ts, scheduler.checkin_ts))
+        self.assertTrue(scheduler._tick())
+        kinds = [c.args[1]
+                 for c in scheduler._execute_cycle.call_args_list]
+        self.assertEqual(kinds, [trae_scheduler.CYCLE_HOUR,
+                                 trae_scheduler.CYCLE_CHECKIN])
+
+    def test_seconds_until_next_considers_checkin_moment(self):
+        scheduler, clock, _ = self.make_random(ratio=0.5)
+        scheduler._execute_cycle = mock.Mock()
+        clock.set(scheduler.checkin_ts - 60)
+        scheduler._tick()                                   # 结清过期的维护目标
+        scheduler._execute_cycle.reset_mock()
+        clock.set(scheduler.checkin_ts - 5)
+        self.assertEqual(scheduler._seconds_until_next(), 5.0)
+        clock.set(scheduler.checkin_ts - 60)
+        self.assertEqual(scheduler._seconds_until_next(),
+                         trae_scheduler.POLL_MAX_SECONDS)
+        scheduler.enabled = False
+        self.assertEqual(scheduler._seconds_until_next(),
+                         trae_scheduler.POLL_MAX_SECONDS)
+
+    def test_window_from_env_and_invalid_env_falls_back(self):
+        clock = FakeClock(beijing_epoch(2026, 11, 11, 9))
+        with mock.patch.dict(os.environ, {
+                "TRAE_CHECKIN_WINDOW_START": "10:30",
+                "TRAE_CHECKIN_WINDOW_END": "11:30"}, clear=False):
+            scheduler = self.direct(clock)
+        self.assertEqual(scheduler.checkin_window, (37800.0, 41400.0))
+        self.assertEqual(scheduler.checkin_time, "11:00:00")
+        with mock.patch.dict(os.environ, {
+                "TRAE_CHECKIN_WINDOW_START": "22:00",
+                "TRAE_CHECKIN_WINDOW_END": "09:00"}, clear=False):
+            # 终点早于起点：整体回退默认窗口，而不是静默反转
+            bad = self.direct(clock)
+        self.assertEqual(bad.checkin_window, (32400.0, 79200.0))
+
+    def test_configure_can_pin_a_fixed_time_without_rng(self):
+        scheduler, _, _ = self.make_random(ratio=0.5)
+        before = scheduler._rng.calls
+        scheduler.configure(checkin_window_start="10:00",
+                            checkin_window_end="10:00")
+        self.assertEqual(scheduler.checkin_window, (36000.0, 36000.0))
+        self.assertEqual(scheduler.checkin_time, "10:00:00")
+        # 只有维护窗口抖动掷了一次骰子；固定时刻不碰随机源
+        self.assertEqual(scheduler._rng.calls, before + 1)
+        # 今日已执行后改窗口：窗口更新，时刻明天才生效
+        scheduler.checkin_fired_day = scheduler.checkin_day
+        scheduler.configure(checkin_window_start="12:00",
+                            checkin_window_end="13:00")
+        self.assertEqual(scheduler.checkin_window, (43200.0, 46800.0))
+        self.assertEqual(scheduler.checkin_time, "10:00:00")
+        status = scheduler.status()
+        self.assertEqual(status["checkin_window_start"], "12:00")
+        self.assertEqual(status["checkin_window_end"], "13:00")
+
+    def test_window_persists_through_state_file(self):
+        clock = FakeClock(beijing_epoch(2026, 11, 11, 9))
+        scheduler = self.direct(clock)
+        scheduler.configure(checkin_window_start="10:00",
+                            checkin_window_end="12:00")
+        scheduler._save_state()
+        with open(os.path.join(self.tmp, "scheduler.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["version"], 4)
+        self.assertEqual(state["checkin_window"], {"start": 36000.0, "end": 43200.0})
+        self.assertEqual(state["checkin_ts"], scheduler.checkin_ts)
+        # 重启：窗口与时刻都从落盘恢复（构造参数、环境变量都不给）
+        restarted = self.direct(FakeClock(clock.ts + 60), ratio=0.9)
+        self.assertEqual(restarted.checkin_window, (36000.0, 43200.0))
+        self.assertEqual(restarted.checkin_ts, scheduler.checkin_ts)
+
+    def test_first_run_persists_drawn_moment_without_start(self):
+        # 首次运行没有旧状态、也没人调 start()：抽出的时刻也得立刻落盘，紧接着重启不重掷
+        scheduler = self.direct(FakeClock(beijing_epoch(2026, 11, 11, 9)))
+        with open(os.path.join(self.tmp, "scheduler.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["checkin_ts"], scheduler.checkin_ts)
+        self.assertEqual(state["checkin_day"], "2026-11-11")
+
+    def test_old_state_without_checkin_fields_loads(self):
+        old_state = {
+            "version": 3, "kind": "scheduler_state", "enabled": True,
+            "last_run_time": "2026-11-11 09:12:30",
+            "next_run_time": "2026-11-11 21:12:30",
+        }
+        with open(os.path.join(self.tmp, "scheduler.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(old_state, fh)
+        scheduler = self.direct(FakeClock(beijing_epoch(2026, 11, 11, 9)))
+        self.assertEqual(scheduler.checkin_window, (32400.0, 79200.0))
+        self.assertEqual(scheduler.checkin_day, "2026-11-11")
+        self.assertEqual(scheduler.checkin_time, "15:30:00")
+        self.assertFalse(scheduler.checkin_fired)
+        self.assertEqual(scheduler.last_checkin_summary, "")
+        scheduler._tick()                                   # 落盘升级到 v4
+        with open(os.path.join(self.tmp, "scheduler.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["version"], 4)
+        self.assertIn("checkin_window", state)
 
 
 if __name__ == "__main__":

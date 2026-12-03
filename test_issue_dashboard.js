@@ -413,6 +413,55 @@ test('额度构成按北京时间汇总最近到期日的剩余积分', () => {
   assert.match(nodes.grantsWrap.innerHTML, /签到奖励<\/td>.*>42<\/td>.*>2026-11-30<\/td>/);
 });
 
+test('调度状态行：随机签到窗口 / 今日时刻 / 执行状态，旧后端按 checkin_times 回退', () => {
+  const source = extract('function _schedCheckinText(s){', 'async function loadSchedulerStatus(){');
+  const checkinText = new Function(source + '\nreturn _schedCheckinText;')();
+  const base = { checkin_ts: 1762131000, checkin_window_start: '09:00', checkin_window_end: '22:00', checkin_time: '15:30:00' };
+  assert.strictEqual(checkinText(base), '09:00~22:00 随机（北京时间）· 今日 15:30:00 待执行');
+  assert.strictEqual(checkinText({ ...base, checkin_passed: true }), '09:00~22:00 随机（北京时间）· 今日 15:30:00 待补跑');
+  assert.strictEqual(checkinText({ ...base, checkin_fired: true, checkin_ok: true }), '09:00~22:00 随机（北京时间）· 今日 15:30:00 已执行');
+  assert.strictEqual(checkinText({ ...base, checkin_fired: true, checkin_ok: false }), '09:00~22:00 随机（北京时间）· 今日 15:30:00 已执行，有失败，巡检会重试');
+  // 旧后端（Qoder）没有随机签到字段：沿用 checkin_times
+  assert.strictEqual(checkinText({ checkin_times: '09:00,21:00' }), '09:00,21:00');
+  assert.strictEqual(checkinText({}), '-');
+  assert.strictEqual(checkinText(null), '-');
+});
+
+test('调度状态行拼出随机签到、保活窗口、时区与上次/下次巡检', async () => {
+  const source = extract('function _schedCheckinText(s){', 'async function triggerSchedulerNow(btn){');
+  const elements = new Map();
+  const document = {
+    getElementById: id => {
+      if (!elements.has(id)) elements.set(id, {});
+      return elements.get(id);
+    },
+  };
+  const status = {
+    enabled: true, hours: [9, 21], mode: '每日 09:00 / 21:00 维护巡检；签到每天 09:00~22:00 北京时间随机时刻',
+    checkin_ts: 1762131000, checkin_window_start: '09:00', checkin_window_end: '22:00', checkin_time: '15:30:00',
+    timezone: 'KST +0900', last_run_time: '2026-12-03 09:12:30', next_run_time: '2026-12-03 21:12:30',
+  };
+  const load = new Function('document', 'getJSON', 'window', 'SCHED', '_schedParse', 'renderSchedDial',
+    source + '\nreturn loadSchedulerStatus;')(
+      document, async () => status, { VIEW_REALM: 'cn' }, { checkin: [], keepalive: [] }, () => [], () => {});
+  await load();
+  assert.strictEqual(elements.get('schedTimes').textContent,
+    '签到 09:00~22:00 随机（北京时间）· 今日 15:30:00 待执行 · 保活 09:00/21:00'
+    + ' · 时区 KST +0900 · 上次 2026-12-03 09:12:30 · 下次 2026-12-03 21:12:30');
+  assert.strictEqual(elements.get('schedStatusText').textContent, '运行中 · ' + status.mode);
+  assert.strictEqual(elements.get('btnToggleSched').textContent, '暂停调度');
+  assert.strictEqual(elements.get('schedDot').className, 'dot');
+  // 国际版视图：服务端 mode_intl 说明没有每日签到
+  const loadIntl = new Function('document', 'getJSON', 'window', 'SCHED', '_schedParse', 'renderSchedDial',
+    source + '\nreturn loadSchedulerStatus;')(
+      document, async () => ({ ...status, mode_intl: '国际版无每日签到', enabled: false }),
+      { VIEW_REALM: 'intl' }, { checkin: [], keepalive: [] }, () => [], () => {});
+  await loadIntl();
+  assert.strictEqual(elements.get('schedStatusText').textContent, '已暂停');
+  assert.strictEqual(elements.get('btnToggleSched').textContent, '启用调度');
+  assert.strictEqual(elements.get('schedDot').className, 'dot off');
+});
+
 console.log('');
 console.log('dashboard issue regression');
 console.log('  file      : ' + htmlPath);

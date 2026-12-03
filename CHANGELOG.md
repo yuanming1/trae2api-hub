@@ -4,6 +4,7 @@
 
 - 新增 New API 兼容积分接口 `GET /api/usage/token`（尾斜杠同义）。默认复用 `/credits/summary` 本地快照，映射为 `data.total_available` / `total_used` / `total_granted` / `unlimited_quota`；快照超过 1 小时只放行一次 `/accounts/credits` 逐账号强刷，鉴权沿用现有 API Key / 面板会话。
 - 新增 New API 余额换算所需的公开只读 `GET /api/status`，固定返回 `data.quota_per_unit: 1`，避免 Trae 积分被再次换算截断。
+- 每日签到改为**每天随机时刻**：每个北京时间签到日在 `09:00~22:00` 窗口内随机抽一个时刻，到点只跑签到（账号间仍 45~120s 错峰）；时刻落盘、重启不重掷，到点时进程不在则当天恢复后补跑，跨日不补。`09:00 / 21:00` 维护巡检在该时刻之前不再跑签到，之后仅在本日签到未成功时兜底重试（`claim_checkin` 幂等，成功后不重复）。窗口用 `TRAE_CHECKIN_WINDOW_START` / `TRAE_CHECKIN_WINDOW_END`（`HH:MM`，北京时间）或 `Scheduler.configure(checkin_window_start=…, checkin_window_end=…)` 调整；起止相同即固定时刻。`GET /scheduler` 新增 `checkin_window_start/end`、`checkin_time`、`checkin_fired/ok/due`、`timezone`，看板调度栏显示「签到 09:00~22:00 随机（北京时间）· 今日 HH:MM:SS 待执行/待补跑/已执行」及保活窗口与时区。
 
 ### 修复
 
@@ -19,6 +20,8 @@
 
 ### 验证
 
+- `test_issue_scheduling.py` 新增 `RandomCheckinScheduleTests`（16 例）：时刻按比例落在窗口内、跨重启不重掷、到点只跑一次、当天错过补跑、跨日不补、维护巡检时刻前不抢跑 / 失败后兜底重试、签到周期不动维护窗口、两者同时到点先巡检、环境变量与 `configure` 调窗口、v3 旧状态自动升级 v4。旧抖动测试把随机窗口挪到 23:00~24:00 隔离。整套在 `TZ=UTC0 / KST-9 / EST5 / NST-3:30` 下通过（签到日界按北京时间，与机器时区无关）。
+- `test_issue_dashboard.js` 新增调度状态行回归：随机签到文案三态、旧后端 `checkin_times` 回退、国际版视图。
 - 新增 `test_issue_checkin_center.py` / `test_issue_checkin_center.js` 与 HTTP 层回归并纳入 CI。夹具取自实测响应的裁剪版，不含真实账号标识；未使用真实账号触发签到。
 - `_test_trae.py` [6] 新增 SOLO 流式未声明工具名透传回归。
 - 新增 `test_issue_solo_stray_tool.py`（纳入 CI）：真实 `ThreadingHTTPServer` + 真实 Handler，只换假上游吐出越界工具名，覆盖 `/v1/messages` 流式 / 带正文 / 非流式、`/v1/responses`、`/v1/chat/completions`（compact 别名进守卫、目录名短路到 `_handle_agent_solo`）。同一用例对旧守卫跑：非流式收到的正是线上原文 `上游瞬时故障 (HTTP 502)…SOLO returned a tool outside the requested tools`，且 502 被判为瞬时故障触发同账号自动重试；流式则 200 开流后中途断掉。另覆盖回灌过滤：混合历史只剔越界调用与回执、`index` 重编、合法往返原样、未声明 `tools` 不过滤、`/v1/chat/completions` 与 `/v1/messages` 发给上游的报文不含陌生名；以及本地校验拒绝：`/v1/messages`、`/v1/responses`、chat 别名三路的坏图片均回 400 + 原文并记入 `record_error`、不触上游，目录名对照路保持不变。`deepseek-v4.1-flash` 真实链路：基线 / 污染历史 / 3.2MB 大请求均 200，直连上游对带陌生工具名的历史同样 200。
