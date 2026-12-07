@@ -434,6 +434,41 @@ def _access_token(account):
                or getattr(account, "token", "") or "")
 
 
+def checkin_enabled(account):
+    """Eligibility for the check-in path; INTL capability is reported separately."""
+    return (bool(_access_token(account))
+            and (bool(getattr(account, "enabled", True))
+                 or (getattr(account, "realm", "cn") == "cn"
+                     and getattr(account, "checkin_when_disabled", False) is True)))
+
+
+def _store_checkin_result(account, result, observed_at, logs):
+    """一次签到观测落盘，两份写在同一个 extra.checkin 里，顺序不能反。
+
+    先写「已确认签到」的日期对（update_checkin_cache：observed_at /
+    last_checked_at，遇到更旧的观测会跳过），再合并签到日明细
+    （store_checkin_result：days / at_ts，连续签到天数跨重启保留）。
+    落盘只在新确认一个签到日时发生（store_checkin_result 的 new_day 规则）：
+    「今日已签」的轮询和未签到观测不产生必须落盘的新信息，不重复写盘。
+    """
+    moment = result.get("observed_at", observed_at)
+    previous = _checkin_state_of(account)
+    previous_at = trae_accounts._checkin_observed_at(previous)
+    if previous_at is not None and moment < previous_at <= trae_accounts._now():
+        return  # 更旧的观测不覆盖更新的确认（与 update_checkin_cache 的口径一致）
+    # 连续天数的种子必须在确认对写入之前取：旧快照没有 days 明细时靠 at 回退，
+    # 而 update_checkin_cache 会把 at 刷成这次观测时刻。
+    prior = _local_checkin_days(previous)
+    try:
+        trae_accounts.update_checkin_cache(account, result, moment, persist=False)
+    except Exception as exc:
+        logs.append("! [%s] 签到状态保存失败：%s" % (_name_of(account), _scrub(exc, 160)))
+    try:
+        store_checkin_result(account, result, ts=moment, prior=prior)
+    except Exception:
+        pass
+
+
 def _refresh_token(account):
     return str(getattr(account, "refresh_token", "") or "")
 
@@ -1773,12 +1808,16 @@ def _persist_account(account):
         return False
 
 
-def store_checkin_result(account, result, ts=None):
+def store_checkin_result(account, result, ts=None, prior=None):
     """把一次签到结果写进账号快照 extra.checkin，返回写入后的快照。
 
     result 认两种形状：trae_client.claim_checkin 的结果（带 raw）或
     checkin_credits/status 的原始响应。days 明细只增不删；确认 checked_in 时
     把当天记进去（幂等），hourly 轮询不会重复计数，也只有「新的一天」才落盘。
+
+    prior：写入前已有的签到日（_local_checkin_days 的结果）。调用方若在本函数
+    之前还写过 extra.checkin（例如确认对 update_checkin_cache 会刷新 at），必须
+    传入写入前的种子，否则旧快照靠 at 回退出来的种子会被刷成今天。
     """
     if not isinstance(result, dict):
         return {}
@@ -1793,10 +1832,15 @@ def store_checkin_result(account, result, ts=None):
         except Exception:                           # noqa: BLE001
             return {}
     state = _checkin_state_of(account)
+    checked_in = result.get("checked_in")
+    if not isinstance(checked_in, bool):
+        # 上游没给出明确的是/否不算一次「未签到」观测：保留上次确认的状态，
+        # 不把今天已确认的签到抹掉（与 update_checkin_cache 的口径一致）。
+        return dict(state)
     # 「今天是否已经记过」要按**写入前**的快照判断：旧快照靠 at 回退种子，
     # 如果先写了新的 at 再取种子，种子永远是今天，新的一天就永远不落盘。
-    known_days = set(_local_checkin_days(state))
-    checked_in = bool(result.get("checked_in"))
+    known_days = (set(prior) if prior is not None
+                  else set(_local_checkin_days(state)))
     day = checkin_day_key(moment)
     state["at"] = _iso(moment)
     state["at_ts"] = int(moment)
@@ -1889,7 +1933,8 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
     """
     started = time.time()
     client = _client_module()
-    targets = _iter_accounts(pool=pool, accounts=accounts)
+    targets = (a for a in _iter_accounts(pool=pool, accounts=accounts, include_disabled=True)
+               if checkin_enabled(a))
     pacing = _ensure_pacing(pacing, "checkin")
     waits = []
     paced_seconds = 0.0
@@ -1919,6 +1964,7 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
                 logs.append("… 签到节流：等待 %.1f 秒后处理 [%s]"
                             % (delay, name))
         calls_made += 1
+        observed_at = time.time()
         try:
             res = client.claim_checkin(account, realm="cn")
         except Exception as exc:                       # noqa: BLE001
@@ -1946,11 +1992,7 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
             logs.append("! [%s] 签到未生效：%s"
                         % (name, res.get("message") or "未知原因"))
         snapshot[uid] = dict(res)
-        try:
-            # 连续签到天数靠这份快照跨重启保留（store_checkin_result 只在新的一天落盘）
-            store_checkin_result(account, res)
-        except Exception:
-            pass
+        _store_checkin_result(account, res, observed_at, logs)
         if not res.get("already"):
             # 「今日已签」的 hourly 轮询不记流水，否则成功率面板全是 +0 的重复行
             _record_checkin_activity(
@@ -2459,7 +2501,7 @@ def run_task(code, pool=None, accounts=None, trigger="manual", pacing=None,
 
 
 def run_all_tasks(pool=None, accounts=None, trigger="manual", codes=None,
-                  pacing=None):
+                  pacing=None, checkin_accounts=None):
     """按固定顺序跑完维护任务（含每日签到），并把本轮摘要写入 last_cycle。
 
     pacing 只传给 daily_checkin（签到错峰）；保活/权益刷新仍按各自的 0.2s
@@ -2473,7 +2515,9 @@ def run_all_tasks(pool=None, accounts=None, trigger="manual", codes=None,
         # 签到节流只用于 daily_checkin；保活/权益刷新沿用各自的 0.2s 默认，
         # 避免调度巡检被 45~120s 的签到错峰拖慢。
         task_pacing = pacing if code == "daily_checkin" else None
-        result = run_task(code, pool=pool, accounts=accounts, trigger=trigger,
+        task_accounts = (checkin_accounts if code == "daily_checkin"
+                         and checkin_accounts is not None else accounts)
+        result = run_task(code, pool=pool, accounts=task_accounts, trigger=trigger,
                           pacing=task_pacing)
         results[code] = result
         ok = bool(result.get("ok")) and ok
@@ -3028,6 +3072,11 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
                 "error": "account not found", "message": "未找到账号",
                 "claimed": [], "next_available_at": None,
                 "next_available_note": "", "credits": {"ok": False}}
+    if not checkin_enabled(account):
+        msg = "账号已停用或缺少凭证，跳过签到"
+        return {"ok": False, "logs": ["— " + msg], "earned_credit": 0,
+                "message": msg, "claimed": [], "credits": {"ok": False},
+                "skipped": True, "next_available_at": None, "next_available_note": ""}
     realm = getattr(account, "realm", "cn")
     if realm != "cn":
         return {"ok": False, "logs": ["— [%s] 国际版没有每日签到接口，跳过"
@@ -3036,6 +3085,7 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
                 "claimed": [], "credits": {"ok": False}, "skipped": True,
                 "next_available_at": None, "next_available_note": ""}
     client = _client_module()
+    observed_at = time.time()
     try:
         res = client.claim_checkin(account, realm="cn")
     except Exception as exc:                           # noqa: BLE001
@@ -3048,10 +3098,7 @@ def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
     name = _name_of(account)
     logs = []
     # 账号面板的签到按钮此前不回写快照：签到卡片要等下一次权益刷新才更新
-    try:
-        store_checkin_result(account, res)
-    except Exception:
-        pass
+    _store_checkin_result(account, res, observed_at, logs)
     if not res.get("already"):
         _record_checkin_activity(
             account, bool(res.get("ok")),
@@ -3091,7 +3138,7 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
     若要按 issue #6 的 45~120s 错峰，显式传 interval=45, jitter=75、
     pacing=...，或设置 TRAE_MANUAL_CHECKIN_*。
     """
-    targets = [a for a in (targets or []) if a is not None]
+    targets = [a for a in (targets or []) if a is not None and checkin_enabled(a)]
     pacing, pacing_source = resolve_manual_checkin_pacing(
         gap=gap, inter_gap=inter_gap, interval=interval, jitter=jitter,
         pacing=pacing)
@@ -3120,6 +3167,7 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
                 logs.append("… 签到节流：等待 %.1f 秒后处理 [%s]"
                             % (delay, name))
         calls_made += 1
+        observed_at = time.time()
         try:
             res = _client_module().claim_checkin(account, realm="cn")
         except Exception as exc:                       # noqa: BLE001
@@ -3143,10 +3191,15 @@ def run_batch_daily_checkin(targets, gap=1.0, inter_gap=1.5, pacing=None,
             "checked_in": bool(res.get("checked_in")),
             "message": res.get("message") or "",
         })
-        logs.append(("✓ [%s] 今日已签到（积分 %s）" if res.get("already")
-                     else "✓ [%s] 签到成功，到账 +%s（积分 %s）")
-                    % ((name, res.get("credits")) if res.get("already")
-                       else (name, earned, res.get("credits"))))
+        if not ok:
+            logs.append("! [%s] 签到未生效：%s"
+                        % (name, res.get("message") or "未知原因"))
+        elif res.get("already"):
+            logs.append("✓ [%s] 今日已签到（积分 %s）" % (name, res.get("credits")))
+        else:
+            logs.append("✓ [%s] 签到成功，到账 +%s（积分 %s）"
+                        % (name, earned, res.get("credits")))
+        _store_checkin_result(account, res, observed_at, logs)
     pacing_info = pacing_view(pacing)
     pacing_info["source"] = pacing_source
     return {"ok": ok_all, "results": results, "logs": logs,
@@ -3182,7 +3235,10 @@ def run_batch_checkin(targets, gap=None, inter_gap=None, pacing=None,
         gap=gap, inter_gap=inter_gap, interval=interval, jitter=jitter,
         pacing=pacing)
     started = time.time()
-    result = run_all_tasks(accounts=targets, trigger="manual", pacing=pacing)
+    active = [a for a in targets if getattr(a, "enabled", True) and _access_token(a)]
+    result = run_all_tasks(accounts=active, checkin_accounts=targets,
+                           codes=None if active else ("daily_checkin",),
+                           trigger="manual", pacing=pacing)
     pacing_info = pacing_view(pacing)
     pacing_info["source"] = pacing_source
     logs = ["本次执行维护任务（每日签到 / Token 保活 / 权益用量 / 模型目录 / 到期提醒）",
@@ -3190,7 +3246,9 @@ def run_batch_checkin(targets, gap=None, inter_gap=None, pacing=None,
             % (pacing_info["interval"], pacing_info["jitter"],
                pacing_info.get("source") or "-")]
     for code in TASK_ORDER:
-        item = (result.get("results") or {}).get(code) or {}
+        item = (result.get("results") or {}).get(code)
+        if item is None:
+            continue
         logs.append("—— %s：%s" % (TASK_NAMES.get(code, code),
                                   "成功" if item.get("ok") else "失败"))
         logs.extend([l for l in (item.get("logs") or [])

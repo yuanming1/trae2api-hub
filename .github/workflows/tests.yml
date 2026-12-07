@@ -35,6 +35,7 @@ jobs:
           python -m unittest test_issue_risk
           python -m unittest test_issue_checkin_center
           python -m unittest test_qoder_adapter test_qoder_http
+          python -m unittest test_live_catalog
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

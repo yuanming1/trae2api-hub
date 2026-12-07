@@ -723,17 +723,27 @@ class Scheduler(object):
                                                  time.localtime(started))
             self.last_cycle_kind = cycle_kind
         self.log("开始执行%s (%s)..." % (label, trigger_reason))
-        accounts = [a for a in (getattr(self.pool, "accounts", []) or [])
-                    if getattr(a, "enabled", True)
+        source = list(getattr(self.pool, "accounts", []) or [])
+        accounts = [a for a in source if getattr(a, "enabled", True)
                     and trae_tasks._access_token(a)]
-        if not accounts:
+        checkin_accounts = [a for a in source if trae_tasks.checkin_enabled(a)]
+        if not accounts and not checkin_accounts:
             self.log("暂无可用的活跃账号，跳过本次巡检")
             self._save_state()
             return
         codes = self._cycle_codes(cycle_kind, started)
+        if not accounts:
+            # 没有启用中的推理账号、只剩「停用仍签到」的例外账号：只跑签到，
+            # 其余维护任务没有可执行的账号。
+            codes = tuple(c for c in codes if c == CHECKIN_CODE)
+            if not codes:
+                # 今日签到已成功：不为一句「今日已签」再付一遍错峰等待
+                self.log("暂无可用的活跃账号，今日签到已成功，跳过本次巡检")
+                self._save_state()
+                return
         result = trae_tasks.run_all_tasks(
-            accounts=accounts, trigger=cycle_kind, codes=codes,
-            pacing=self.checkin_pacing)
+            accounts=accounts, checkin_accounts=checkin_accounts, trigger=cycle_kind,
+            codes=codes, pacing=self.checkin_pacing)
         results = result.get("results") or {}
         for code in codes:
             item = results.get(code) or {}
@@ -754,6 +764,8 @@ class Scheduler(object):
             "duration_ms": int(duration * 1000),
             "accounts": len(accounts),
             "codes": list(codes),
+            "checkin_accounts": sum(getattr(a, "realm", "cn") == "cn"
+                                    for a in checkin_accounts),
             "schedule_jitter_seconds": self.schedule_jitter_seconds,
             "checkin_pacing": self._schedule_pacing_view(),
             "checkin_time": self.checkin_time,

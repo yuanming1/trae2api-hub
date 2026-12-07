@@ -88,7 +88,7 @@ except Exception:                           # ImportError / 语法错误都回�
 
 TRAE_CLIENT_SOURCE = "trae_client" if _trae_client is not None else "embedded"
 
-VERSION = "1.7.2"
+VERSION = "1.8.0"
 
 SOLO_MODEL_ALIASES = {
     "Seed-Code": "Doubao-Seed-Code",
@@ -600,7 +600,6 @@ def _prune_login_attempts(now=None, window=60):
             del _login_attempts[ip]
 
 
-_models_cache = {"intl": {"at": 0.0, "data": None}, "cn": {"at": 0.0, "data": None}}
 
 # Usage accounting: every upstream response carries a usage block, and the
 # proxy also records one JSONL line per request.
@@ -1639,15 +1638,15 @@ def account_credit_view(account):
     remain = max(0, limit - consumed)
     if isinstance(remain, float):
         remain = round(remain, 2)
-    checkin = (getattr(account, "extra", {}) or {}).get("checkin") or {}
+    checkin = trae_accounts._checkin_cache(account)
     try:
         checkin_credits = int(checkin.get("credits") or 0)
     except (TypeError, ValueError):
         checkin_credits = 0
     return {
         "checkin": checkin_credits,
-        "checkin_at": checkin.get("at") or "",
-        "checked_in": bool(checkin.get("checked_in")),
+        "checkin_at": checkin.get("at") or checkin.get("checkin_at") or "",
+        "checked_in": checkin.get("checked_in") is True,
         "plan": plan,
         "remain": remain,
         "limit": limit,
@@ -1686,12 +1685,14 @@ def account_fetch_credits(account):
             fn = getattr(client, "checkin_status", None)
             if callable(fn):
                 try:
+                    observed_at = time.time()
                     st = fn(account, realm="cn")
                     if isinstance(st, dict) and st.get("credits") is not None:
-                        # 统一走 trae_tasks.store_checkin_result：以前这里整份覆盖
-                        # extra.checkin，会把签到日明细（连续天数）一并抹掉。
+                        # 确认对（observed_at / checked_in）与签到日明细（连续天数）写在
+                        # 同一份 extra.checkin 里，统一走这个入口；落盘由下面的
+                        # account.set_usage 完成（新确认一个签到日时入口内部也会落盘）。
                         import trae_tasks
-                        trae_tasks.store_checkin_result(account, st)
+                        trae_tasks._store_checkin_result(account, st, observed_at, errors)
                 except Exception as exc:
                     errors.append("checkin_status: %s" % str(exc)[:160])
     try:
@@ -3243,136 +3244,38 @@ def qoder_model_name(model):
 
 
 def fetch_models(realm=None, refresh=False):
-    r = trae_realm(realm or CURRENT_REALM)
-    with _lock:
-        c = _models_cache.get(r) or {"at": 0.0, "data": None}
-        if not refresh and c["data"] and time.time() - c["at"] < 300:
-            return c["data"]
-    # trae_catalog.available_models 是唯一目录装配入口：
-    #   - 动态 model_list 决定 available，快照全量保留并补元数据；
-    #   - INTL 无动态接口时快照全量 available=True；
-    #   - 上下文 / max_tokens / thinking 等字段由快照原样带出。
-    account = POOL.pick(realm=r) if POOL else None
-    entries = []
-    source = "snapshot"
-    try:
-        rows = trae_catalog.available_models(r, account=account,
-                                             refresh=bool(refresh))
-        entries = [(row.get("upstream_key") or row.get("key"), row)
-                   for row in rows
-                   if (row.get("upstream_key") or row.get("key"))]
-        source = "dynamic" if any(row.get("dynamic") for row in rows) else "snapshot"
-    except Exception as exc:
-        log("available_models failed (%s): %s" % (r, str(exc)[:160]),
-            level="WARN", tag="models")
-        entries = []
-    if not entries:
-        # 最后一道兜底：动态发现 + 本地快照 + overlay（保证目录不空）
-        live = read_dynamic_models(realm=r)
-        if not live:
-            live = read_local_models(realm=r)
-            known = {mid for mid, _ in live}
-            for key, meta in _overlay_models(r):
-                if key not in known:
-                    live.append((key, meta))
-        entries = merge_catalog(live, realm=r)
-    with _lock:
-        _models_cache[r] = {"at": time.time(), "data": entries,
-                            "source": source}
-    return entries
+    """Stable gateway pool catalog; no upstream account data or discovery overlay."""
+    realm = trae_realm(realm or CURRENT_REALM)
+    return [(mid, meta) for mid, meta in read_local_models(realm) if is_chat_model(mid)]
 
 
-def discovery_path(realm):
-    return os.path.join(USAGE_DIR, "model_discovery_%s.json" % realm)
+def fetch_model_diagnostics(realm, refresh=False):
+    """Panel-only UI catalog for one ready account in the requested realm."""
+    realm = trae_realm(realm)
+    account = POOL.pick(realm=realm) if POOL else None
+    if account is None:
+        return fetch_models(realm), "snapshot:no-account"
+    rows, source = trae_catalog.available_models(realm, account=account, refresh=refresh,
+                                                 with_source=True)
+    return [(row["upstream_key"], row) for row in rows
+            if is_chat_model(row["upstream_key"])], source
 
 
-def load_discovery(realm):
-    try:
-        with open(discovery_path(realm), encoding="utf-8") as handle:
-            data = json.load(handle)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def save_discovery(realm, rows, source="dynamic"):
-    """保存最近一次成功发现的模型（运行期 overlay，不写内置快照）。"""
-    old = load_discovery(realm)
-    old_keys = {str(item.get("key")) for item in (old.get("models") or [])
-                if isinstance(item, dict) and item.get("key")}
-    new_keys = {str(item.get("key")) for item in (rows or [])
-                if isinstance(item, dict) and item.get("key")}
-    doc = {
-        "realm": realm,
-        "at": time.time(),
-        "source": source,
-        "count": len(new_keys),
-        "added": sorted(new_keys - old_keys),
-        "removed": sorted(old_keys - new_keys),
-        "models": rows or [],
-    }
-    try:
-        os.makedirs(USAGE_DIR, exist_ok=True)
-        tmp = discovery_path(realm) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(doc, handle, ensure_ascii=False, indent=1)
-        os.replace(tmp, discovery_path(realm))
-    except Exception as exc:
-        log("model discovery overlay save failed: %s" % str(exc)[:140],
-            level="WARN", tag="models")
-    return doc
-
-
-def _overlay_models(realm):
-    doc = load_discovery(realm)
-    out = []
-    for item in doc.get("models") or []:
-        if not isinstance(item, dict):
-            continue
-        key = item.get("key")
-        if not key:
-            continue
-        meta = dict(item.get("meta") or {})
-        meta.setdefault("discovered", True)
-        meta.setdefault("discovery_source", doc.get("source") or "dynamic")
-        out.append((key, meta))
-    return out
+_CATALOG_DISCOVERY_STATUS = {}  # Panel-only fetch summary; no model names or account data.
 
 
 def refresh_model_discovery(realm=None):
-    """强制刷新一个区的模型发现，写 overlay 并返回差异。"""
-    r = trae_realm(realm or CURRENT_REALM)
-    live = read_dynamic_models(realm=r)
-    source = "dynamic"
-    rows = []
-    if live:
-        rows = [{"key": mid, "meta": dict(meta or {})} for mid, meta in live]
-        save_discovery(r, rows, source="dynamic")
-    else:
-        source = "snapshot"
-        local = read_local_models(realm=r)
-        rows = [{"key": mid, "meta": dict(meta or {})} for mid, meta in local]
-        # 官方动态接口不可用时，保留上次成功发现的模型
-        known = {item["key"] for item in rows}
-        for key, meta in _overlay_models(r):
-            if key not in known:
-                rows.append({"key": key, "meta": meta})
-        # 首次没有 overlay 时把本地快照也记一份，面板能看到快照模型；
-        # 已有动态 overlay 时不覆盖，避免动态发现的新模型被快照冲掉。
-        if not load_discovery(r).get("count"):
-            save_discovery(r, rows, source="snapshot")
+    """Compare live panel diagnostics to the local snapshot, without persisting account data."""
+    realm = trae_realm(realm or CURRENT_REALM)
+    rows, source = fetch_model_diagnostics(realm, refresh=True)
+    baseline = {mid for mid, _ in fetch_models(realm)}
+    keys = [mid for mid, _ in rows]
+    result = {"ok": True, "realm": realm, "source": source, "count": len(keys),
+              "added": sorted(set(keys) - baseline), "removed": [],
+              "at": time.time(), "models": keys}
     with _lock:
-        _models_cache.pop(r, None)
-    try:
-        trae_catalog.reload()
-    except Exception:
-        pass
-    doc = load_discovery(r)
-    return {"ok": True, "realm": r, "source": source,
-            "count": len(rows), "added": doc.get("added") or [],
-            "removed": doc.get("removed") or [],
-            "at": doc.get("at") or time.time(),
-            "models": [row["key"] for row in rows]}
+        _CATALOG_DISCOVERY_STATUS[realm] = {k: result[k] for k in ("source", "at")}
+    return result
 
 
 MODEL_PROBE_LOCK = threading.RLock()
@@ -3395,7 +3298,7 @@ def _probe_models_for_scope(scope):
         for mid, meta in fetch_models(realm=realm):
             # 目录里 available=false 的模型当前账号/套餐不允许调用，
             # 默认不探测；否则自动探测会拿 20 个 4023 把任务打成失败。
-            if meta.get("available") is False:
+            if not model_entry(mid, meta, realm=realm).get("available"):
                 continue
             out.append({"key": mid, "realm": realm,
                         "meta": meta or {}})
@@ -3491,91 +3394,27 @@ def model_health_summary():
     return summary
 
 
-def fetch_models_merged():
-    """#26 步4：两区并集，逐条附区域标注。返回 [(mid, meta, realm)]。
-
-    同一上游 key 在两区都有的**只保留一条**（当前区优先），避免客户端看到
-    重复 id；顺序为「当前区在前 + 各自清单顺序」。
-    """
-    out = []
-    seen = set()
-    cur = CURRENT_REALM if CURRENT_REALM in ("cn", "intl") else "cn"
-    for r in (cur, "intl" if cur == "cn" else "cn"):
-        for mid, meta in fetch_models(realm=r):
-            if mid in seen:
-                continue
-            seen.add(mid)
-            out.append((mid, meta, r))
-    return out
+def fetch_models_merged(realm=None):
+    """Return both realm buckets; visibility and deduplication happen after serialization."""
+    cur = trae_realm(realm or CURRENT_REALM)
+    return [(mid, meta, region) for region in (cur, "intl" if cur == "cn" else "cn")
+            for mid, meta in fetch_models(realm=region)]
 
 
-def read_dynamic_models(realm=None):
-    """Trae model_list 动态拉取（PROTOCOL §八）。失败返回 []（回落快照）。
-
-    CN：POST {core}/api/ide/v1/model_list body {"type":"chat"} -> model_configs[]
-    INTL：该 host/path 未注册，返回 403 no schema found -> 走本机缓存/快照。
-    鉴权失败（HTTP 401/403 且不是 no-schema）时先刷新一次 token 再重试。
-    """
-    r = trae_realm(realm or CURRENT_REALM)
-    if r == "intl":
-        # 国际版 model_list 未注册（403 no schema found），直接走内置快照：
-        # 既省上游压力，也避免 403 触发一次无意义的 token 刷新。
-        return []
-    account = POOL.pick(realm=r) if POOL else None
-    if account is None:
-        return []
-    body = json.dumps({"type": "chat"}).encode("utf-8")
-    payload = None
-    refreshed = False
-    for host in trae_core_candidates(r):
-        for attempt in (0, 1):
-            url = validate_public_http_url(
-                host.rstrip("/") + TRAE_MODEL_LIST_PATH)
-            try:
-                req = urllib.request.Request(
-                    url, data=body, method="POST",
-                    headers=trae_auth_headers(account, r, sse=False))
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    payload = json.loads(resp.read().decode("utf-8", "replace"))
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403) and not refreshed and attempt == 0:
-                    if trae_refresh_account(account, r):
-                        refreshed = True
-                        continue
-                log("model discovery failed on %s: HTTP %s" % (host, exc.code))
-                break
-            except Exception as exc:
-                log("model discovery failed on %s: %s"
-                    % (host, str(exc)[:160]))
-                break
-        if payload is not None:
-            break
-    if payload is None:
-        return []
-    configs = payload.get("model_configs") or payload.get("models") or []
-    out = []
-    for m in configs:
-        if not isinstance(m, dict):
-            continue
-        mid = m.get("name") or m.get("id") or m.get("key")
-        if not mid:
-            continue
-        # 官方原始条目**全字段原样**透传（display_name/model_type/multimodal/
-        # is_default/custom_config/icon... 一律不裁剪），仅补 id/name 兼容键。
-        row = dict(m)
-        row["id"] = mid
-        row.setdefault("name", mid)
-        row.setdefault("display_name", m.get("display_name") or mid)
-        out.append((mid, row))
-    if out:
-        log("model discovery ok: %d chat models from %s" % (len(out), r))
-        try:
-            save_discovery(r, [{"key": mid, "meta": dict(meta or {})}
-                               for mid, meta in out], source="dynamic")
-        except Exception:
-            pass
-    return out
+def dedupe_model_entries(rows):
+    """Prefer a callable duplicate over an unavailable earlier realm row."""
+    by_key = {}
+    for row in rows:
+        key = (row.get("owned_by"), row.get("upstream_key") or row["id"])
+        prior = by_key.get(key)
+        if prior is None or (prior.get("available") is False and row.get("available") is True):
+            by_key[key] = row
+    out = {}
+    for row in by_key.values():
+        prior = out.get(row["id"])
+        if prior is None or (prior.get("available") is False and row.get("available") is True):
+            out[row["id"]] = row
+    return list(out.values())
 
 
 def _parse_hhmm(value):
@@ -3687,22 +3526,18 @@ def model_entry(mid, meta, realm=None):
     item["display_name"] = display_name
     catalog_available = meta.get("available")
     pool_available = model_availability(mid, realm, meta)
-    if mid in SOLO_AGENT_MODELS:
-        # These models are served by the portable SOLO channel; they are not
-        # raw_chat-only and no longer need the desktop App.
-        item["available"] = bool(pool_available)
+    item["available"] = (enabled and bool(pool_available) and catalog_available is not False
+                         and not meta.get("catalog_only"))
+    if meta.get("catalog_only"):
+        item["catalog_only"] = True
+        item["access"] = "catalog_only"
+        item["disabled_reason"] = "当前网关没有这个模型的已知推理通道。"
+    elif realm == "cn" and mid in SOLO_AGENT_MODELS:
         item["access"] = "solo"
-    elif catalog_available is None:
-        item["available"] = bool(pool_available)
-    else:
-        item["available"] = bool(catalog_available) and bool(pool_available)
-        if catalog_available is False:
-            item["catalog_only"] = True
-            item["access"] = "client_catalog"
-            item["disabled_reason"] = (
-                "官方客户端目录中存在该模型；但当前账号的 raw_chat model_list "
-                "未返回它。网关暂未接入 Agent 通道，直接请求会返回 4023；"
-                "这不等于账号套餐不可用。")
+    if meta.get("dynamic"):
+        item["catalog_eligible"] = meta.get("catalog_eligible")
+        if meta.get("catalog_display_name"):
+            item["catalog_display_name"] = meta["catalog_display_name"]
     if realm == "intl" and mid in INTL_UNAVAILABLE_MODELS:
         item["available"] = False
         item["catalog_only"] = True
@@ -3716,8 +3551,7 @@ def model_entry(mid, meta, realm=None):
         item["access"] = "upgrade_required"
         item["disabled_reason"] = "需要升级套餐：当前 Free 计划不可用（官方客户端同样加锁）"
     item["catalog_available"] = catalog_available
-    if catalog_available is not None:
-        item["live"] = bool(meta.get("dynamic")) or bool(catalog_available and not meta.get("dynamic"))
+    item["live"] = bool(meta.get("dynamic"))
     item["dynamic"] = bool(meta.get("dynamic"))
     if realm:
         # #26 步4：该条来自哪个区域（默认单区视图也带，便于面板/客户端标注）
@@ -4015,6 +3849,18 @@ def model_entry(mid, meta, realm=None):
     except Exception:
         pass
     return item
+
+
+def filter_visible_models(rows, include_unavailable=False):
+    """客户端可见模型列表：默认隐藏 available=False 的目录条目。
+
+    `catalog_only` / 已下线模型仍保留在 `?include_unavailable=1` 和看板里，
+    但普通 OpenAI 客户端默认看不到它们，避免选中后收到 4023/2001。
+    """
+    if include_unavailable:
+        return list(rows or ())
+    return [m for m in (rows or ()) if isinstance(m, dict)
+            and m.get("available") is not False and not m.get("catalog_only")]
 
 
 # ---------------------------------------------------------------------------
@@ -10198,7 +10044,9 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path.startswith("/diag"):
             return True
-        if path in ("/models/available", "/settings/model-context"):
+        if path in ("/models/available", "/settings/model-context", "/models/discovery",
+                    "/models/discover", "/models/health", "/models/probe",
+                    "/models/probe/status"):
             return True
         if path.startswith("/admin") or path.startswith("/pricing"):
             return True
@@ -10461,6 +10309,7 @@ class Handler(BaseHTTPRequestHandler):
         # 会带回上一次 chat 的残留值 —— 那会让面板把「上一次的出口」当成「本次的」。
         self.realm_used = ""
         self.realm_reason = ""
+        self.key_entry = None
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -10647,18 +10496,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/models/discovery":
             if not self._authorized():
                 return
-            docs = {}
-            for realm in ("cn", "intl"):
-                doc = load_discovery(realm)
-                docs[realm] = {
-                    "at": doc.get("at") or 0,
-                    "source": doc.get("source") or "",
-                    "count": doc.get("count") or 0,
-                    "added": doc.get("added") or [],
-                    "removed": doc.get("removed") or [],
-                    "age_seconds": int(time.time() - float(doc.get("at") or 0))
-                    if doc.get("at") else None,
-                }
+            with _lock:
+                docs = {realm: dict(_CATALOG_DISCOVERY_STATUS.get(realm, {}))
+                        for realm in ("cn", "intl")}
+            for realm, doc in docs.items():
+                doc["count"] = len(fetch_models(realm))
+                doc.setdefault("source", "snapshot")
+                doc["age_seconds"] = int(time.time() - doc["at"]) if doc.get("at") else None
             return self._json(200, {"realms": docs,
                                     "probe": model_health_summary(),
                                     "job": probe_state()})
@@ -10676,54 +10520,39 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models", "/models/available", "/admin/models"):
             if not self._authorized():
                 return
-            req_realm = self._request_realm() or CURRENT_REALM
-            try:
-                entries = fetch_models(realm=req_realm)
-            except Exception as exc:
-                return self._error(502, str(exc))
-            merge = str((query.get("merge_realms") or [""])[0]).lower() in (
-                "1", "true", "yes", "on")
+            req_realm = trae_realm(self._request_realm() or CURRENT_REALM)
+            truthy = ("1", "true", "yes", "on")
+            diagnostics = (path in ("/models/available", "/admin/models") or
+                           (query.get("include_unavailable") or [""])[0].lower() in truthy)
+            if diagnostics and not self._panel_ok():
+                return self._error(401, "panel password required", "invalid_request_error")
+            merge = (not self._key_realm() and
+                     (query.get("merge_realms") or [""])[0].lower() in truthy)
+            realms = (req_realm, "intl" if req_realm == "cn" else "cn") if merge else (req_realm,)
+            all_data, sources = [], {}
+            for region in realms:
+                if diagnostics:
+                    rows, sources[region] = fetch_model_diagnostics(region)
+                else:
+                    rows, sources[region] = fetch_models(realm=region), trae_catalog.snapshot_source(region)
+                for mid, meta in rows:
+                    item = model_entry(mid, meta, realm=region)
+                    if (self._key_model_error(item["id"]) or self._banned_model_error(item["id"])
+                            or self._banned_model_error(mid)):
+                        continue
+                    all_data.append(item)
+            qoder_rows = self._qoder_visible_models("all" if merge else req_realm)
+            all_data.extend(qoder_rows)
+            data = dedupe_model_entries(filter_visible_models(all_data, diagnostics))
+            body = {"object": "list", "data": data, "realm": "all" if merge else req_realm,
+                    "count": len(data), "qoder_count": len(qoder_rows),
+                    "available_count": sum(m.get("available") is True for m in data),
+                    "catalog_source": sources if merge else sources[req_realm]}
+            if diagnostics:
+                body.update(all_count=len(all_data), hidden_count=len(all_data) - len(data))
             if merge:
-                # #26 步4：两区并集（**opt-in**）。默认必须保持单区视图 ——
-                # 否则 _verify_models 与既有客户端会看到「多出来的」别区模型。
-                merged = fetch_models_merged()
-                data = [model_entry(mid, meta, realm=r)
-                        for mid, meta, r in merged]
-                qoder_rows = self._qoder_visible_models("all")
-                data.extend(qoder_rows)
-                return self._json(200, {
-                    "object": "list", "data": data,
-                    "realm": "all", "merged": True,
-                    "count": len(data),
-                    "available_count": sum(1 for m in data
-                                           if m.get("available") is True),
-                    "qoder_count": len(qoder_rows),
-                    "realms": ["cn", "intl"]})
-            data = [model_entry(mid, meta, realm=req_realm)
-                    for mid, meta in entries]
-            # Qoder CN 作为第三个上游并进来。它是 opt-in 之外的默认行为，
-            # 但**只在凭据可读时**才列——列了却调不通比不列更糟。
-            # 名字带 `qoder/` 前缀，避免和 Trae 的 GLM-5.3 / Kimi-K3 撞名：
-            # 两家都有 GLM-5.3，同名会让客户端选到错的那家。
-            qoder_rows = self._qoder_visible_models(req_realm)
-            if qoder_rows:
-                data = data + qoder_rows
-            try:
-                try:
-                    catalog_source = trae_catalog.available_source(req_realm)
-                except Exception:
-                    catalog_source = trae_catalog.snapshot_source(req_realm)
-            except Exception as exc:   # 只读探针：失败也不能拖垮模型列表
-                catalog_source = "unknown"
-                log("catalog source probe failed: %s" % exc, level="WARN")
-            return self._json(200, {
-                "object": "list", "data": data,
-                "realm": req_realm or CURRENT_REALM,
-                "count": len(data),
-                "available_count": sum(1 for m in data
-                                       if m.get("available") is True),
-                "qoder_count": len(qoder_rows),
-                "catalog_source": catalog_source})
+                body.update(merged=True, realms=list(realms))
+            return self._json(200, body)
         if path in ("/usage", "/v1/usage"):
             if not self._authorized():
                 return
@@ -11680,12 +11509,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not target:
                     return self._json(200, {"ok": False,
                                             "msg": "未找到指定的账号"})
-                targets = [target]
+                targets = [target] if trae_tasks.checkin_enabled(target) else []
             else:
                 # 不再按区域过滤：签到能力运行时探测，接口不存在的账号会在
                 # 日志里给出明确原因（历史问题：国际版点签到完全没反应）。
-                targets = [a for a in POOL.accounts
-                           if a.enabled and a.access_token]
+                targets = [a for a in POOL.accounts if trae_tasks.checkin_enabled(a)]
             if not targets:
                 return self._json(200, {"ok": False, "msg": "未找到可用账号（账号已禁用或缺少凭证）"})
             res = trae_tasks.run_batch_checkin(targets, gap=1.0)
@@ -11755,9 +11583,10 @@ class Handler(BaseHTTPRequestHandler):
             for account in targets:
                 if account is None:
                     continue
-                if not account.enabled or not account.access_token:
-                    continue            # 跳过的账号不占用防风控等待
-                if last_at is not None:
+                if not trae_tasks.checkin_enabled(account):
+                    continue            # 跳过的账号不占用等待
+                checkin_supported = getattr(account, "realm", "cn") == "cn"
+                if checkin_supported and last_at is not None:
                     # 账号之间保持 >= CHECKIN_MIN_GAP（与 trae_tasks.py 声明的
                     # >=1.0s 一致）；try/finally 让失败路径同样计时间隔。
                     idle = CHECKIN_MIN_GAP - (time.time() - last_at)
@@ -11767,7 +11596,8 @@ class Handler(BaseHTTPRequestHandler):
                     res = trae_tasks.run_checkin(account, gap=CHECKIN_MIN_GAP,
                                                   only_daily=True)
                 finally:
-                    last_at = time.time()
+                    if checkin_supported:
+                        last_at = time.time()
                 results.append({
                     "uid": account.uid,
                     "nickname": account_label(account),
@@ -12555,11 +12385,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self._payload_or_error()
             if body is None: return
             uid = str(body.get("uid") or "").strip()
-            val = bool(body.get("value"))
+            val = body.get("value")
+            if not isinstance(val, bool):
+                return self._error(400, "value must be a boolean", "invalid_request_error")
             acc = POOL.get(uid) if POOL else None
             if not acc: return self._error(404, "account not found")
             acc.checkin_when_disabled = val
-            if hasattr(acc, 'save'): acc.save(ACCOUNTS_DIR)
+            acc.save()
             return self._json(200, {"ok": True, "uid": uid, "checkinWhenDisabled": val})
         if path == "/credits/probe":
             return self._json(200, {"ok": True, "results": []})
