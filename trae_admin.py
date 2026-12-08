@@ -20,6 +20,15 @@ def groups_view(accounts):
             for name, row in sorted(groups.items())]
 
 
+def _model_cooldowns(account, now):
+    """该账号仍在冷却中的模型（看板用）；视图异常不能拖垮总览。"""
+    try:
+        view = getattr(account, "model_cooldowns_view", None)
+        return view(now=now) if callable(view) else []
+    except Exception:
+        return []
+
+
 def build_overview(rows, accounts, now=None, bucket_count=36, bucket_seconds=600):
     """Six-hour traffic, exact per-account attribution; never fabricate empty activity."""
     now = time.time() if now is None else float(now)
@@ -35,7 +44,9 @@ def build_overview(rows, accounts, now=None, bucket_count=36, bucket_seconds=600
             "enabled": bool(account.enabled),
             "ready": bool(account.enabled and account.access_token and account.ready()),
             "success": 0, "failed": 0, "tokens": 0,
-            "buckets": [0]*bucket_count}
+            "buckets": [0]*bucket_count,
+            # 哪些模型在该账号上冷却中（只影响这些模型，账号本身可能仍 ready）
+            "modelCooldowns": _model_cooldowns(account, now)}
     total_success = total_failure = tokens = unattributed = 0
     for row in rows:
         if not isinstance(row, dict):

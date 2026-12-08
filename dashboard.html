@@ -4576,15 +4576,17 @@ function cpRenderTraffic(traffic){
 function cpBucketDetail(index){const b=CP_OVERVIEW?.traffic?.buckets?.[index];const el=document.getElementById('cpBucketDetail');if(b&&el)el.textContent=b.time+' · 成功 '+fmt(b.success)+' · 失败 '+fmt(b.failed)+' · 总计 '+fmt(b.success+b.failed);}
 function cpRenderOverview(data){
  CP_OVERVIEW=data;const t=data.traffic||{},accounts=data.accounts||[],ready=accounts.filter(a=>a.ready).length,disabled=accounts.filter(a=>!a.enabled).length,unavailable=accounts.length-ready-disabled;
+ const modelCoolCount=accounts.reduce((n,a)=>n+((Array.isArray(a.modelCooldowns)?a.modelCooldowns:[]).length),0);
  const rate=t.success_rate,alive=t.total>0;const verdict=!alive?'等待流量':rate>=98?'运行平稳':rate>=90?'留意波动':'需要关注';
  document.getElementById('cpVerdict').textContent=verdict;const period=document.getElementById('cpPeriod');period.style.color=!alive?'var(--text-quaternary)':rate>=98?'var(--viz-success)':rate>=90?'var(--amber-color)':'var(--viz-failure)';period.classList.toggle('cp-heroPeriodLive',alive);
  document.getElementById('cpHeroMeta').textContent='v'+data.version+' · 已连接 · '+new Date(data.generated_at*1000).toLocaleTimeString();document.getElementById('cpLiveLabel').textContent='实时';
  cpCount(document.getElementById('cpRequestTotal'),t.total||0);document.getElementById('cpSuccess').textContent=fmt(t.success||0);document.getElementById('cpFailed').textContent=fmt(t.failed||0);
  document.getElementById('cpRatioBar').innerHTML=(t.success?'<span class="cp-ratioSegment cp-splitSuccess" style="flex-grow:'+t.success+'"></span>':'')+(t.failed?'<span class="cp-ratioSegment cp-splitFailure" style="flex-grow:'+t.failed+'"></span>':'');
- const tiles=[['success','成功率',rate==null?'—':rate.toFixed(1)+'%','窗口内共 '+fmt(t.total||0)+' 次请求',rate],['accounts','账号',fmt(accounts.length),ready+' 个可用 · '+(disabled+unavailable)+' 个未参与调度',accounts.length?ready/accounts.length*100:null],['keys','API 密钥',fmt(data.keys||0),'当前启用的客户端 API Key',null],['models','可用模型',fmt(data.models||0),'双区域目录中的模型',null]];
+ const tiles=[['success','成功率',rate==null?'—':rate.toFixed(1)+'%','窗口内共 '+fmt(t.total||0)+' 次请求',rate],['accounts','账号',fmt(accounts.length),ready+' 个可用 · '+(disabled+unavailable)+' 个未参与调度',accounts.length?ready/accounts.length*100:null],['modelCooldowns','模型冷却',fmt(modelCoolCount),'按模型限额冻结中的「账号×模型」组合',null],['models','可用模型',fmt(data.models||0),'双区域目录中的模型',null]];
  const health=document.getElementById('adminHealth');health.innerHTML=tiles.map(([id,label,value,hint,meter])=>'<article class="cp-statTile" data-cp-reveal style="--tile-accent:'+(id==='success'&&rate!=null?'var(--viz-success)':'var(--border-hover)')+'"><span class="cp-statLabel">'+label+'</span><strong class="cp-statValue">'+value+'</strong>'+(meter!=null?cpMeter(meter):'')+'<span class="cp-statHint">'+hint+'</span></article>').join('');
  const totals=(t.buckets||[]).map(b=>b.success+b.failed);cpRenderWire(totals);cpRenderTraffic(t);
- document.getElementById('adminAccountCompare').innerHTML=accounts.length?'<ul class="cp-fleetList">'+accounts.map((a,i)=>'<li class="cp-fleetRow"><span class="cp-fleetRank">'+String(i+1).padStart(2,'0')+'</span><div class="cp-fleetIdentity"><span class="cp-fleetName">'+esc(a.nickname||a.uid)+'</span><span class="cp-fleetMeta">'+esc(a.group||'未分组')+' · '+(a.realm==='cn'?'国内':'国际')+' · '+(a.ready?'可用':!a.enabled?'停用':'暂不可用')+'</span></div><div class="cp-fleetSpark">'+cpSpark(a.buckets||[])+'</div><div class="cp-fleetNumbers"><span class="cp-fleetTotal">'+fmt(a.total)+'</span><span class="cp-fleetTotalLabel">次请求</span></div><div class="cp-fleetRate"><span class="cp-fleetRateValue">'+(a.success_rate==null?'—':a.success_rate.toFixed(1)+'%')+'</span>'+cpMeter(a.success_rate)+'</div></li>').join('')+'</ul>'+(data.unattributed?'<p class="cp-emptyNote">另有 '+fmt(data.unattributed)+' 次请求未归属当前账号。</p>':''):'<p class="cp-emptyNote">尚无账号，导入后即可查看真实账号流量。</p>';
+ document.getElementById('adminAccountCompare').innerHTML=accounts.length?'<ul class="cp-fleetList">'+accounts.map((a,i)=>{const mc=Array.isArray(a.modelCooldowns)?a.modelCooldowns:[];
+  return '<li class="cp-fleetRow"><span class="cp-fleetRank">'+String(i+1).padStart(2,'0')+'</span><div class="cp-fleetIdentity"><span class="cp-fleetName">'+esc(a.nickname||a.uid)+'</span><span class="cp-fleetMeta">'+esc(a.group||'未分组')+' · '+(a.realm==='cn'?'国内':'国际')+' · '+(a.ready?'可用':!a.enabled?'停用':'暂不可用')+(mc.length?(' · '+mc.map(m=>esc(m.model)+' '+esc(fmtRemain(m.remaining))+' 冷却').join('，')):'')+'</span></div><div class="cp-fleetSpark">'+cpSpark(a.buckets||[])+'</div><div class="cp-fleetNumbers"><span class="cp-fleetTotal">'+fmt(a.total)+'</span><span class="cp-fleetTotalLabel">次请求</span></div><div class="cp-fleetRate"><span class="cp-fleetRateValue">'+(a.success_rate==null?'—':a.success_rate.toFixed(1)+'%')+'</span>'+cpMeter(a.success_rate)+'</div></li>';}).join('')+'</ul>'+(data.unattributed?'<p class="cp-emptyNote">另有 '+fmt(data.unattributed)+' 次请求未归属当前账号。</p>':''):'<p class="cp-emptyNote">尚无账号，导入后即可查看真实账号流量。</p>';
  const segment=(n,cls)=>n?'<span class="cp-healthSegment '+cls+'" style="flex-grow:'+n+'"></span>':'';
  document.getElementById('cpCredentialHealth').innerHTML='<div class="cp-healthBar">'+segment(ready,'cp-healthActive')+segment(unavailable,'cp-healthUnavailable')+segment(disabled,'cp-healthDisabled')+'</div><ul class="cp-healthLegend"><li><i class="cp-healthKey cp-healthActive"></i>可用 <b>'+ready+'</b></li><li><i class="cp-healthKey cp-healthUnavailable"></i>暂不可用 <b>'+unavailable+'</b></li><li><i class="cp-healthKey cp-healthDisabled"></i>停用 <b>'+disabled+'</b></li></ul><div class="cp-typeBreakdown"><span class="cp-typeBreakdownLabel">账号出口</span><div class="cp-typeList">'+['cn','intl'].map(r=>'<span class="cp-typeChip">'+(r==='cn'?'国内':'国际')+' <b>'+accounts.filter(a=>a.realm===r).length+'</b></span>').join('')+'</div></div>';
  const rows=[['默认出口',data.realm==='cn'?'国内版':'国际版'],['会话调度','会话粘性 + 轮询'],['启用 API Key',data.keys||0],['路由规则',data.routing_rules||0],['网关版本',data.version],['运行时长',Math.floor((data.uptime_seconds||0)/3600)+'h '+Math.floor((data.uptime_seconds||0)%3600/60)+'m'],['日志存储','logs / 本地']];
@@ -4857,7 +4859,8 @@ async function adminRenderOverview(){
     return '<tr><td><b>'+esc(a.nickname||a.uid)+'</b><div class="hint" style="margin:0">'+esc(a.group||'未分组')+' · '+esc(a.realm||'intl')+'</div></td><td>'+esc(state)+'</td><td>'+n(a.credits&&a.credits.remain)+'</td><td>'+n(u.requests)+'</td><td>'+n(v)+'</td><td><span class="bar-fill" style="width:'+(v==null?0:Math.max(0,Number(v)/max*100))+'%;min-width:0"></span></td></tr>';
   }).join('')+'</tbody></table>':'<div class="stat-empty">尚无账号。添加或导入账号后显示真实横向对比。</div>';
   const enabled=list.filter(a=>a.enabled), cooldown=list.filter(a=>a.inCooldown), errors=list.filter(a=>a.lastError), unknown=list.filter(a=>!a.credits);
-  const tiles=[['启用账号',enabled.length+' / '+list.length,'启用不等于已验证可用'],['冷却 / 错误记录',cooldown.length+' / '+errors.length,'来自账号实时状态'],['余额未知',unknown.length,'没有成功查询的余额不作零处理']];
+  const modelCoolCount = list.reduce((n,a)=>n + ((Array.isArray(a.modelCooldowns)?a.modelCooldowns:[]).length), 0);
+  const tiles=[['启用账号',enabled.length+' / '+list.length,'启用不等于已验证可用'],['冷却 / 错误记录',cooldown.length+' / '+errors.length,'来自账号实时状态'],['模型冷却',modelCoolCount,'按模型限额冻结中的「账号×模型」组合'],['余额未知',unknown.length,'没有成功查询的余额不作零处理']];
   health.innerHTML=tiles.map(x=>'<div class="admin-health-item"><small>'+x[0]+'</small><b>'+esc(x[1])+'</b><span>'+x[2]+'</span></div>').join('')+'<div class="admin-health-item"><small>网关健康接口</small><b id="adminHealthStatus">查询中</b><span id="adminHealthDetail">GET /health</span></div>';
   try{const h=await getJSON('/health');const q=h.quality||{};document.getElementById('adminHealthStatus').textContent=h.ok===false?'报告异常':'可达';document.getElementById('adminHealthDetail').textContent='TTFT p50 '+(q.ttft_p50_ms==null?'无样本':ms(q.ttft_p50_ms))+' · '+new Date().toLocaleTimeString();}
   catch(e){const el=document.getElementById('adminHealthStatus');if(el)el.textContent='读取失败';const det=document.getElementById('adminHealthDetail');if(det)det.textContent=e.message;}
@@ -7359,6 +7362,41 @@ async function doCheckin(btn){
 
 var fmt = n => (n ?? 0).toLocaleString('en-US');
 var esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));const ms = v => v == null ? '—' : (v >= 1000 ? (v/1000).toFixed(2) + ' s' : Math.round(v) + ' ms');
+// 冷却恢复时间按北京时间（东 8 区）显示：年-月-日 时:分:秒，不受浏览器本地时区影响
+function fmtCstTime(epochSec){
+  const sec = Number(epochSec);
+  if(!(sec > 0)) return '';
+  const d = new Date(sec * 1000 + 8 * 3600 * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate())
+    + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds());
+}
+// 剩余秒数 → 人话：2h 内 mm:ss，超 1h 用 x 小时 y 分，跨天加「x 天」
+function fmtRemain(sec){
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if(s < 3600) return Math.floor(s / 60) + ':' + p2(s % 60);
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor(s % 86400 / 3600);
+  const mins = Math.floor(s % 3600 / 60);
+  return (days ? days + ' 天 ' : '') + (days && !hours ? '' : hours + ' 小时 ')
+    + (days && !mins ? '' : mins + ' 分');
+}
+const p2 = n => String(n).padStart(2, '0');
+const MODEL_LIMIT_LABEL = { 3004: '请求频控', 4007: '用户限额', 4009: '标准额度', 4021: '今日限额' };
+// 模型级冷却徽标行：来自后端 /accounts 的 a.modelCooldowns（quota=4008 / limit=3004 一类 / throttle=普通 429）
+function modelCooldownBadges(a){
+  const rows = Array.isArray(a && a.modelCooldowns) ? a.modelCooldowns : [];
+  if(!rows.length) return '';
+  return rows.map(m => {
+    const label = MODEL_LIMIT_LABEL[m.code] || (m.reason === 'quota' ? '额度用尽' : m.reason === 'limit' ? '模型限额' : '频控');
+    const tier = m.reason === 'limit' && m.strikes > 0 ? ' · 第' + m.strikes + '档' : '';
+    const tip = m.model + ' 在该账号冷却中（' + label + tier + '）'
+      + '\n恢复时间（北京时间）：' + fmtCstTime(m.until)
+      + '\n剩余 ' + fmtRemain(m.remaining) + '；冷却期内该账号不再接收此模型的请求，其它模型不受影响';
+    return '<span class="badge warn mini" title="' + esc(tip) + '">' + esc(m.model) + ' 冷却 '
+      + esc(fmtRemain(m.remaining)) + (m.code ? ' (' + m.code + ')' : '') + '</span>';
+  }).join(' ');
+}
 var pct = v => v == null ? '—' : v.toFixed(1) + '%';
 
 function perfRow(label, b, unit, fmtFn, color){
@@ -7735,6 +7773,8 @@ function accountRow(a){
               : a.inCooldown ? '<span class="badge warn">冷却 ' + (a.cooldownFor||0) + 's</span>'
               : a.expiresIn === 'expired' ? '<span class="badge bad">已过期</span>'
               : '<span class="badge ok">可用</span>';
+  // 模型级冷却（4008 / 3004 一类 / 普通 429）：账号可用但个别模型被上游冻结
+  const modelCool = modelCooldownBadges(a);
   const err = a.lastError ? '<div class="hint" style="color:var(--warn);margin:2px 0 0">' + esc(a.lastError) + '</div>' : '';
   const cred = a.credits;
   // issue #141 后续：额度构成就贴在该账号的积分旁边（不再要求去别处看）
@@ -7797,6 +7837,7 @@ function accountRow(a){
     + (a.machineId ? ('<div class="mono" style="color:var(--dim);font-size:10px;margin-top:2px" title="由账号UID稳定派生的专属设备码，防多号关联风控">设备码: ' + esc(a.machineId.slice(0,14)) + '...</div>') : '')
     + (a.note ? ('<div class="hint" style="margin:3px 0 0" title="备注（issue #69）"><span style="color:var(--accent)">备注</span> ' + esc(a.note) + '</div>') : '')
     + '<div class="admin-row-group">组：' + esc(a.group || '未分组') + ' <button class="sec mini" data-uid="' + accountRefAttr + '" onclick="adminEditGroup(this.dataset.uid)">编辑组</button></div>'
+    + (modelCool ? '<div class="hint" style="margin:3px 0 0;display:flex;gap:4px;flex-wrap:wrap">' + modelCool + '</div>' : '')
     + err + '</td>'
     + '<td style="text-align:center">' + state + _ckOff + '</td>'
     + '<td style="text-align:center;white-space:nowrap">' + accountGuardBadge(a) + '</td>'

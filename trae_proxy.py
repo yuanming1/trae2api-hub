@@ -554,6 +554,26 @@ class ProviderQuota(TerminalProviderError):
         self.retry_after = self.cooldown_seconds if retry_after is None else retry_after
 
 
+class ProviderRateLimit(TerminalProviderError):
+    """Trae 3004/4007/4009/4021: the account hit a per-model request/usage limit.
+
+    4008 ends the request; this one does not have to. The gateway cools only
+    (account, model) — Account.cool_model_limit, 2h -> 6h -> 24h — and rotates
+    to another account, or another realm under an automatic rule, before the
+    429 reaches the client. retry_after is the shortest cooldown left in the pool.
+    """
+
+    def __init__(self, provider_code, message="", retry_after=None):
+        self.provider_code = provider_code
+        self.retry_after = retry_after
+        _status, kind = TRAE_ERROR_MAP[provider_code]
+        text = str(message or "").strip()
+        super().__init__(429, "Trae %d %s: %s" % (
+            provider_code, kind, text[:300] or (
+                "this model is rate-limited on every available account; "
+                "wait for the cooldown to end.")))
+
+
 class ProviderRisk(TerminalProviderError):
     """Terminal Trae refusal with its original business code, not an auth failure."""
 
@@ -6560,7 +6580,7 @@ def _open_agent_solo_chat(account, payload, timeout):
         with exc:
             detail = exc.read(2000).decode("utf-8", "replace")
         terminal = _terminal_provider_from_payload(_trae_json_or_none(detail))
-        if isinstance(terminal, ProviderQuota):
+        if isinstance(terminal, (ProviderQuota, ProviderRateLimit)):
             raise terminal from exc
         raise RuntimeError("solo HTTP %s: %s" % (exc.code, detail[:800]))
     return resp, model
@@ -6580,7 +6600,7 @@ def trae_solo_chat(account, payload, timeout=180):
             if event is None:
                 continue
             terminal = _terminal_provider_from_payload(event)
-            if isinstance(terminal, ProviderQuota):
+            if isinstance(terminal, (ProviderQuota, ProviderRateLimit)):
                 raise terminal
             if event.get("code") not in (None, 0):
                 raise RuntimeError("solo error %s: %s" % (event.get("code"), event.get("message") or event.get("msg") or ""))
@@ -6942,7 +6962,13 @@ TRAE_ERROR_MAP = {
     4019: (403, "risk_control"),
     4008: (429, "quota_exceeded"),   # 免费额度用尽，不是 4015 风控
     4023: (400, "model_unknown"),    # 模型未知 -> 用 model_list 的 name
+    # 上游按模型限额（官方客户端枚举）：只冷却命中账号的该模型，换号/换区继续
+    3004: (429, "rate_limit"),       # REQUEST_LIMIT
+    4007: (429, "rate_limit"),       # USER_REQUEST_LIMIT
+    4009: (429, "quota_exceeded"),   # STANDARD_MODE_USAGE_LIMIT
+    4021: (429, "rate_limit"),       # TODAY_USER_REQUEST_LIMIT
 }
+MODEL_LIMIT_CODES = frozenset((3004, 4007, 4009, 4021))
 
 
 def trae_error_status(code, message="", error=""):
@@ -6970,11 +6996,23 @@ def _provider_risk_code(code):
     return None
 
 
-def _terminal_provider_code(code):
+def _terminal_provider_code(code, message=""):
     if (type(code) is int and code == 4008) or code == "4008":
         return ProviderQuota()
     risk_code = _provider_risk_code(code)
-    return ProviderRisk(risk_code) if risk_code is not None else None
+    if risk_code is not None:
+        return ProviderRisk(risk_code)
+    limit_code = _model_limit_code(code)
+    return ProviderRateLimit(limit_code, message) if limit_code is not None else None
+
+
+def _model_limit_code(code):
+    """Trae 按模型限额的业务码（3004 一类）；其它返回 None。"""
+    if type(code) is int and code in MODEL_LIMIT_CODES:
+        return code
+    if isinstance(code, str) and code.isdigit() and int(code) in MODEL_LIMIT_CODES:
+        return int(code)
+    return None
 
 
 def _terminal_provider_from_payload(payload):
@@ -6984,7 +7022,11 @@ def _terminal_provider_from_payload(payload):
     error = payload.get("error")
     if code in (None, "") and isinstance(error, dict):
         code = error.get("code")
-    return _terminal_provider_code(code)
+    if not isinstance(error, dict):
+        error = {}
+    message = (payload.get("message") or payload.get("msg")
+               or error.get("message") or "")
+    return _terminal_provider_code(code, message)
 
 
 # ---- 用量归一 -------------------------------------------------------------
@@ -7708,6 +7750,11 @@ def friendly_upstream_error(code, detail):
                 % (detail[:200] or "(无详情)"),
                 "invalid_tool_arguments")
     # 0.5) Trae 业务码（PROTOCOL §六）：给客户端可执行的中文说明
+    limit = re.search(r"trae (3004|4007|4009|4021)\b", detail)
+    if limit:
+        return ("Trae 上游限额（%s）：该账号的此模型已进入冷却，网关已改用其它账号/区域；"
+                "全部不可用时请按 Retry-After 稍后重试。上游详情：%s"
+                % (limit.group(1), detail[:240] or "(无详情)"), "rate_limit_error")
     if "4008" in detail or "exceeded the quota" in detail.lower():
         return ("Trae 免费额度已用尽（4008 quota exceeded）：等待额度恢复或升级套餐；"
                 "这不是 4015 风控。上游详情：%s" % (detail[:240] or "(无详情)"),
@@ -7749,6 +7796,8 @@ def _to_int_status(status):
 
 
 def _upstream_status_message(exc):
+    if isinstance(exc, ProviderRateLimit):
+        return exc.detail, "rate_limit_error"
     if isinstance(exc, TerminalProviderError):
         return exc.detail, "risk_control" if isinstance(exc, ProviderRisk) else "quota_exceeded"
     return friendly_upstream_error(_to_int_status(exc.status), exc.detail)
@@ -7763,9 +7812,36 @@ def _note_provider_risk(account, exc, model):
 
 
 def _note_provider_quota(account, exc, model):
-    if account is not None:
+    if account is None:
+        return
+    if isinstance(exc, ProviderRateLimit):
+        exc.retry_after = account.cool_model_limit(model, exc.provider_code)
+        log("account %s hit model limit %d on '%s' - cooling this model "
+            "for %.0fs and rotating"
+            % (account.uid[:8], exc.provider_code, model, exc.retry_after),
+            level="WARN", tag="chat")
+    else:
         account.cool_quota(model, exc.cooldown_seconds)
-        exc.account = account
+    exc.account = account
+
+
+def _pool_model_limit_code(realm, model, allowed_uids=None):
+    """本区账号的该模型只要有一个还在「按模型限额」冷却，返回其业务码；否则 None。
+
+    open_upstream 末尾的「全池冷却」只知道剩余秒数，分不清 4008 还是 3004；
+    这里让客户端看到的仍是真正命中的那个码。
+    """
+    if POOL is None:
+        return None
+    for account in POOL.accounts:
+        if account.realm != realm or not account.enabled or not account.access_token:
+            continue
+        if allowed_uids is not None and account.uid not in allowed_uids:
+            continue
+        code = account.model_limit_code(model)
+        if code:
+            return code
+    return None
 
 
 def _quota_wait_in_pool(realm, model, allowed_uids):
@@ -7784,7 +7860,8 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
     if isinstance(exc, ProviderRisk):
         _note_provider_risk(account, exc, model)
         return
-    if isinstance(exc, ProviderQuota):
+    if isinstance(exc, (ProviderQuota, ProviderRateLimit)):
+        # 4008 / 3004 一类都只冻结该账号的该模型，会话绑定保留（冷却期自动绕过）。
         _note_provider_quota(account, exc, model)
         return
     detail = getattr(exc, "detail", "") or ""
@@ -7869,7 +7946,10 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
     层重试覆盖不到。只要 **尚未向客户端发出任何字节**、未超预算、且错误属
     瞬时类（418/5xx/provider_error，且非客户端参数错），就值得重开。
     """
-    if isinstance(exc, (TerminalProviderError, InvalidToolArguments)):
+    if isinstance(exc, InvalidToolArguments):
+        return False
+    # 3004 一类的模型限额不算终态：冷却该账号的该模型后换号/换区重开。
+    if isinstance(exc, TerminalProviderError) and not isinstance(exc, ProviderRateLimit):
         return False
     if emitted_bytes:
         return False
@@ -7884,13 +7964,16 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
 
 
 def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
-                                  holder, account, allowed_uids=None):
+                                  holder, account, allowed_uids=None,
+                                  fallback_realms=(), usage_ctx=None):
     """非流式：流内瞬时错误信封 / 传输抖动 -> 重开上游重新聚合。
 
     仅用于客户端尚未收到任何字节的非流式路径。返回 (chat_obj, account)：
       - 最终信封错误以 UpstreamStatus 抛出（调用方既有分支处理：记账+友好提示）
       - 重开遇到上游终止业务错误时保留该错误；其他重开失败沿用原错误。
       - 传输层瞬时错误（TLS EOF 等）同样触发重开
+      - 3004 一类模型限额：冷却该账号的该模型后换号重开；自动双区规则下
+        （fallback_realms 非空）本区无号可用时换区。
     传入的 resp 由调用方的 with/finally 关闭；本函数只负责关闭重开的新连接。
     """
     cur = resp
@@ -7910,11 +7993,12 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                        TRANSIENT_MAX_RETRIES + 1), level="WARN", tag="chat")
                 time.sleep(attempt + 1)
                 try:
-                    new_resp, account, _ = open_upstream(
+                    new_resp, account, _ = open_upstream_any_realm(
                         payload, session_key=session_key, target_realm=realm,
-                        allowed_uids=allowed_uids)
-                except TerminalProviderError:
-                    raise
+                        allowed_uids=allowed_uids, usage_ctx=usage_ctx,
+                        fallback_realms=fallback_realms)
+                except TerminalProviderError as terminal:
+                    raise _exhausted_error(exc, terminal)
                 except Exception as reopen_exc:
                     log("reopen after envelope error failed: %s"
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
@@ -7935,11 +8019,12 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                        str(exc)[:120]), level="WARN", tag="chat")
                 time.sleep(attempt + 1)
                 try:
-                    new_resp, account, _ = open_upstream(
+                    new_resp, account, _ = open_upstream_any_realm(
                         payload, session_key=session_key, target_realm=realm,
-                        allowed_uids=allowed_uids)
-                except TerminalProviderError:
-                    raise
+                        allowed_uids=allowed_uids, usage_ctx=usage_ctx,
+                        fallback_realms=fallback_realms)
+                except TerminalProviderError as terminal:
+                    raise _exhausted_error(exc, terminal)
                 except Exception as reopen_exc:
                     log("reopen after transport error failed: %s"
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
@@ -8024,6 +8109,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
       · 4001 / 4023        ：客户端参数 / 模型名问题 -> 立即失败，不换号不重试
       · 4015 / 4019        ：上游拒绝 -> 只冷却命中账号，终止当前请求
       · 429                ：模型粒度频控 -> 冷却换号
+      · 4008               ：额度用尽 -> 冻结该账号的该模型 2h，结束本次请求
+      · 3004 一类          ：按模型限额 -> 冻结该账号的该模型（2h/6h/24h 递进）后换号；
+                             本区无号可用时抛 ProviderRateLimit，由调用方决定是否换区
       · 5xx / 传输抖动     ：同账号快速重试（1s/2s），仍失败短冷却换号
     HTTP 200 + event:error 形态由 iter_inner_sse 抛 UpstreamStatus，交给
     _handle_envelope_account_cooldown / should_retry_envelope 处理。
@@ -8076,6 +8164,7 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
     last_detail = ""
     last_429_detail = ""
     saw_429 = False
+    rate_limit = None
     waited_cool = False
 
     for _ in range(total + 2):
@@ -8162,10 +8251,15 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             except Exception as exc:
                 exc_obj = exc
                 if isinstance(exc, getattr(_trae_client, "UpstreamError", ())):
-                    terminal = _terminal_provider_code(exc.code)
+                    terminal = _terminal_provider_code(exc.code, getattr(exc, "message", ""))
                 code, detail = trae_exc_code_detail(exc)
 
             if terminal is not None:
+                if isinstance(terminal, ProviderRateLimit):
+                    # 按模型限额：冻结该账号的该模型，换下一个账号（见循环尾）。
+                    _note_provider_quota(account, terminal, model)
+                    rate_limit = terminal
+                    break
                 if isinstance(terminal, ProviderRisk):
                     _note_provider_risk(account, terminal, model)
                 elif isinstance(terminal, ProviderQuota):
@@ -8217,6 +8311,8 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
             return trae_hold_slot(account, resp), account, body_bytes
 
         last_code, last_detail = code, detail
+        if rate_limit is not None:
+            continue
         if code == 429:
             # 4008 暂停账号上的当前模型，并结束本次请求。
             # 直接把 429 交给客户端（额度恢复后可立即继续用）。
@@ -8273,6 +8369,13 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
 
     if guard_hit is not None:
         raise QuotaBlocked(guard_hit[0], guard_hit[1])
+    if rate_limit is not None:
+        # 本区其它账号也都用上了：沿用限额码，Retry-After 取池内最短冷却。
+        waits = [w for w in (rate_limit.retry_after,
+                             _quota_wait_in_pool(realm, model, allowed_uids)) if w]
+        if waits:
+            rate_limit.retry_after = min(waits)
+        raise rate_limit
     if saw_429:
         raise RateLimited(None, last_429_detail,
                           wait=retry_after_seconds(model, realm))
@@ -8280,6 +8383,9 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
         raise UpstreamStatus(last_code, last_detail or "upstream failed")
     quota_wait = _quota_wait_in_pool(realm, model, allowed_uids)
     if quota_wait:
+        limit_code = _pool_model_limit_code(realm, model, allowed_uids)
+        if limit_code:
+            raise ProviderRateLimit(limit_code, retry_after=quota_wait)
         raise ProviderQuota(retry_after=quota_wait)
     throttled, wait = realm_model_throttled(realm, model)
     if throttled:
@@ -8287,6 +8393,60 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
     raise RuntimeError(
         "no usable account for realm '%s': all are disabled, cooling down, "
         "or expired" % realm)
+
+
+def _exhausted_error(pending, raised):
+    """重开时已无可用账号：若起因是模型限额，沿用最初那条错误与池内最短等待。
+
+    「该模型全池冷却」由 open_upstream 末尾抛出（无 account），分不清冷却来自
+    4008 还是 3004，文案也是通用的；由最初命中的 ProviderRateLimit 来回答。
+    重开时上游真的返回了 4008/3004（带 account）仍按那一次的处理。
+    """
+    if isinstance(pending, ProviderRateLimit) \
+            and isinstance(raised, (ProviderQuota, ProviderRateLimit)) \
+            and getattr(raised, "account", None) is None:
+        waits = [w for w in (pending.retry_after, raised.retry_after) if w]
+        if waits:
+            pending.retry_after = min(waits)
+        return pending
+    return raised
+
+
+def open_upstream_any_realm(payload, session_key=None, target_realm=None,
+                            usage_ctx=None, allowed_uids=None, fallback_realms=()):
+    """open_upstream + 自动双区规则的换区兜底；fallback_realms 为空时等价于 open_upstream。
+
+    只有「按模型限额」会把请求推向其它区域：本区账号的该模型都在冷却时，依次试
+    fallback_realms。4008 终态、风控、瞬时故障、参数错都原样抛出，与单区一致。
+    全部区域都不可用时，抛最初的 ProviderRateLimit，Retry-After 取各区最短冷却。
+    """
+    realms = [target_realm] + [r for r in (fallback_realms or ()) if r and r != target_realm]
+    limit, exhausted, waits = None, None, []
+    for index, realm in enumerate(realms):
+        try:
+            return open_upstream(payload, session_key=session_key, target_realm=realm,
+                                 usage_ctx=usage_ctx, allowed_uids=allowed_uids)
+        except ProviderRateLimit as exc:
+            limit = limit or exc
+            exhausted = exc
+            waits.append(exc.retry_after)
+        except ProviderQuota as exc:
+            # 上游刚返回的 4008 仍是终态；「该区账号全在冷却」才等于该区不可用。
+            if getattr(exc, "account", None) is not None:
+                raise
+            exhausted = exc
+            waits.append(exc.retry_after)
+        if index + 1 < len(realms):
+            log("model limit exhausted realm '%s' for '%s' - trying realm '%s'"
+                % (realm, str(payload.get("model") or ""), realms[index + 1]),
+                level="WARN", tag="realm")
+    if exhausted is None:
+        raise RuntimeError("no realm available for the request")
+    final = limit or exhausted
+    pending = [w for w in waits if w]
+    if pending:
+        final.retry_after = min(pending)
+    raise final
 
 
 def sse_with_heartbeat(source, send, interval=None, idle_limit=None):
@@ -9629,6 +9789,8 @@ class Handler(BaseHTTPRequestHandler):
     key_entry = None
     _routing_realm = ""
     _routing_uids = None
+    # 自动双区规则下本次允许换到的其它区域（模型限额把本区冷却完后兜底）
+    _routing_fallbacks = ()
 
     def handle(self):
         try:
@@ -9761,7 +9923,7 @@ class Handler(BaseHTTPRequestHandler):
         msg, kind = _upstream_status_message(exc)
         return self._json(exc.status, {"error": {"message": msg, "type": kind,
                                                   "code": exc.provider_code}},
-                          retry_after=getattr(exc, "retry_after", 60))
+                          retry_after=getattr(exc, "retry_after", None) or 60)
 
     def _upstream_status_error(self, exc, model, started):
         """open_upstream **同步**抛出的非终态 UpstreamStatus（只有两处，都是 400）：
@@ -10042,6 +10204,7 @@ class Handler(BaseHTTPRequestHandler):
         # Check region conflicts in _model_precheck so all API protocols return 400.
         routing_key = {k: v for k, v in key.items() if k != "realm"}
         accounts = getattr(POOL, "accounts", ())
+        self._routing_fallbacks = ()
         decision = trae_routing.resolve(ACCOUNTS_DIR, accounts, model, key=routing_key)
         self._routing_realm = decision["realm"]
         self._routing_uids = (decision["allowed_uids"] if decision["matched"] or
@@ -10064,6 +10227,9 @@ class Handler(BaseHTTPRequestHandler):
             ]
             if ready_realms:
                 self._routing_realm = random.choice(ready_realms)
+                # 规则本身不限区：本区的该模型被限额冷却后，换到其它就绪区域完成本次请求
+                self._routing_fallbacks = tuple(r for r in ready_realms
+                                                if r != self._routing_realm)
                 return self._routing_realm
         if AUTO_REALM_ENABLED:
             auto = detect_model_realm(model)
@@ -11340,7 +11506,7 @@ class Handler(BaseHTTPRequestHandler):
         request_id = uuid.uuid4().hex
         try:
             result = trae_solo_chat(account, {**payload, "model": model})
-        except ProviderQuota as exc:
+        except (ProviderQuota, ProviderRateLimit) as exc:
             _note_provider_quota(account, exc, model)
             return self._terminal_provider_error(exc, model, started_at)
         except SoloImageError as exc:
@@ -11409,7 +11575,7 @@ class Handler(BaseHTTPRequestHandler):
                 for event, data in sse_with_heartbeat(_iter_solo_events(resp), send):
                     if event == "error":
                         terminal = _terminal_provider_from_payload(data)
-                        if isinstance(terminal, ProviderQuota):
+                        if isinstance(terminal, (ProviderQuota, ProviderRateLimit)):
                             raise terminal
                         raise UpstreamStatus(502, "solo error %s: %s" % (
                             data.get("code"), data.get("message") or data.get("msg") or ""))
@@ -11450,7 +11616,7 @@ class Handler(BaseHTTPRequestHandler):
             status, kind, code = 502, "upstream_error", 502
             detail = getattr(exc, "detail", "") or str(exc)
             message = "Trae SOLO upstream failed: %s" % detail
-            if isinstance(exc, ProviderQuota):
+            if isinstance(exc, (ProviderQuota, ProviderRateLimit)):
                 _note_provider_quota(account, exc, model)
                 if not stream_started:
                     return self._terminal_provider_error(exc, model, started_at)
@@ -12019,9 +12185,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(_st, blocked,
                                    "quota_exceeded" if _st == 429
                                    else "invalid_request_error")
-            upstream, account, _ = open_upstream(
+            upstream, account, _ = open_upstream_any_realm(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
+                usage_ctx=usage_ctx, allowed_uids=self._routing_uids,
+                fallback_realms=self._routing_fallbacks)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
@@ -12063,46 +12230,107 @@ class Handler(BaseHTTPRequestHandler):
             if want_stream:
                 self._sse_begin()
                 first_ms = None
+                # 流内信封重试（同 chat / responses）：只要还没消费到任何上游数据行
+                # 就重开。message_start 是先于上游数据的控制帧，不算「已输出」；重开后
+                # 新一轮转换器会再发一个 message_start，客户端已经有了一个，不能重复。
+                attempts = 0
+                cur = upstream
+                pump_exc = None
+                message_started = False
                 try:
-                    # 守卫链与 chat 主链路**逐字一致**（顺序与参数都不能改）：
-                    #   sse_with_heartbeat(recover_leaked_tool_calls(
-                    #       iter_inner_sse(...), allowed_names=...))
-                    # allowed_names 必须来自**转换后的 chat_req**；用 Anthropic
-                    # 原始 payload 会取不到工具名 -> 回读守卫失效 -> #9/#11 泄漏回归。
-                    inner = sse_with_heartbeat(
-                        recover_leaked_tool_calls(
-                            iter_inner_sse(upstream, holder=holder),
-                            allowed_names=_tool_names_from_payload(chat_req)),
-                        self._sse_write)
-                    for frame in trae_anthropic.stream_anthropic_events(
-                            inner, model, holder):
-                        if first_ms is None:
-                            first_ms = int((time.time() - t_start) * 1000)
-                        self._sse_write(frame)
-                except (BrokenPipeError, ConnectionResetError,
-                        ConnectionAbortedError):
-                    wall = int((time.time() - t_start) * 1000)
-                    record_usage(model, holder.get("usage"), stream=True,
-                                 elapsed_ms=wall, ttft_ms=first_ms,
-                                 gen_ms=(wall - first_ms)
-                                 if first_ms is not None else None,
-                                 fp=fp, account=account.uid,
-                                 effort=usage_ctx.get("effort"),
-                                 effort_requested=usage_ctx.get("effort_requested"),
-                                 solo_timing=usage_ctx.get("solo_timing"),
-                                 key_id=self._key_id_for_usage(),
-                                 realm_reason=usage_ctx.get("realm_reason", ""))
-                    return
-                except UpstreamStatus as exc:
-                    # Anthropic 侧不重开（见 docstring）：直接给终态 error 事件。
-                    _handle_envelope_account_cooldown(account, exc, model=model,
-                                                      session_key=session_key)
+                    while True:
+                        try:
+                            consumed = {"n": 0}
+
+                            def _count_src(src, _c=consumed):
+                                for item in src:
+                                    _c["n"] += 1
+                                    yield item
+
+                            # 守卫链与 chat 主链路**逐字一致**（顺序与参数都不能改）：
+                            #   sse_with_heartbeat(recover_leaked_tool_calls(
+                            #       iter_inner_sse(...), allowed_names=...))
+                            # allowed_names 必须来自**转换后的 chat_req**；用 Anthropic
+                            # 原始 payload 会取不到工具名 -> 回读守卫失效 -> #9/#11 泄漏回归。
+                            inner = _count_src(sse_with_heartbeat(
+                                recover_leaked_tool_calls(
+                                    iter_inner_sse(cur, holder=holder),
+                                    allowed_names=_tool_names_from_payload(chat_req)),
+                                self._sse_write))
+                            for frame in trae_anthropic.stream_anthropic_events(
+                                    inner, model, holder):
+                                if message_started and frame.startswith(b"event: message_start"):
+                                    continue
+                                message_started = True
+                                if first_ms is None:
+                                    first_ms = int((time.time() - t_start) * 1000)
+                                self._sse_write(frame)
+                            break
+                        except (BrokenPipeError, ConnectionResetError,
+                                ConnectionAbortedError):
+                            wall = int((time.time() - t_start) * 1000)
+                            record_usage(model, holder.get("usage"), stream=True,
+                                         elapsed_ms=wall, ttft_ms=first_ms,
+                                         gen_ms=(wall - first_ms)
+                                         if first_ms is not None else None,
+                                         fp=fp, account=account.uid,
+                                         effort=usage_ctx.get("effort"),
+                                         effort_requested=usage_ctx.get("effort_requested"),
+                                         solo_timing=usage_ctx.get("solo_timing"),
+                                         key_id=self._key_id_for_usage(),
+                                         realm_reason=usage_ctx.get("realm_reason", ""))
+                            return
+                        except UpstreamStatus as exc:
+                            _handle_envelope_account_cooldown(account, exc, model=model,
+                                                              session_key=session_key)
+                            if should_retry_envelope(exc, False, attempts) \
+                                    and consumed.get("n", 0) == 0:
+                                attempts += 1
+                                log("anthropic in-stream envelope status %s "
+                                    "(try %d/%d), reopening upstream"
+                                    % (exc.status, attempts + 1,
+                                       TRANSIENT_MAX_RETRIES + 1),
+                                    level="WARN", tag="chat")
+                                time.sleep(attempts)
+                                try:
+                                    cur2, account, _ = open_upstream_any_realm(
+                                        chat_req, session_key=session_key,
+                                        target_realm=req_realm,
+                                        usage_ctx=usage_ctx, allowed_uids=self._routing_uids,
+                                        fallback_realms=self._routing_fallbacks)
+                                except TerminalProviderError as terminal:
+                                    pump_exc = _exhausted_error(exc, terminal)
+                                    break
+                                except Exception as rex:
+                                    log("anthropic reopen failed: %s"
+                                        % str(rex)[:160], level="WARN")
+                                    pump_exc = exc
+                                    break
+                                if cur is not upstream:
+                                    try:
+                                        cur.close()
+                                    except Exception:
+                                        pass
+                                cur = cur2
+                                continue
+                            pump_exc = exc
+                            break
+                finally:
+                    if cur is not upstream:
+                        try:
+                            cur.close()
+                        except Exception:
+                            pass
+                if pump_exc is not None:
+                    exc = pump_exc
                     wall = int((time.time() - t_start) * 1000)
                     record_error(model, exc.status, exc.detail, elapsed_ms=wall)
-                    msg, _ = _upstream_status_message(exc)
+                    msg, kind = _upstream_status_message(exc)
                     log("anthropic upstream status %s: %s"
                         % (exc.status, msg[:200]), level="ERROR", tag="chat")
-                    self._sse_write(trae_anthropic.anthropic_error_frame(msg))
+                    self._sse_write(trae_anthropic.anthropic_error_frame(
+                        msg, "rate_limit_error" if kind == "rate_limit_error"
+                        else "api_error"))
                     self._sse_end()
                     return
                 self._sse_end()
@@ -12121,7 +12349,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account, allowed_uids=self._routing_uids)
+                    holder, account, allowed_uids=self._routing_uids,
+                    fallback_realms=self._routing_fallbacks, usage_ctx=usage_ctx)
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -12136,6 +12365,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000))
                 return self._error(502, "upstream stream error: %s" % exc)
             wall = int((time.time() - t_start) * 1000)
+            # 重开可能换过区：响应头按实际出口
+            self.realm_used = usage_ctx.get("realm") or self.realm_used
             result = trae_anthropic.chat_to_messages(chat_obj, model=model)
             record_usage(model, chat_obj.get("usage"), stream=False,
                          elapsed_ms=wall, fp=fp, account=account.uid,
@@ -12243,9 +12474,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(_st, blocked,
                                    "quota_exceeded" if _st == 429
                                    else "invalid_request_error")
-            upstream, account, _ = open_upstream(
+            upstream, account, _ = open_upstream_any_realm(
                 chat_req, session_key=session_key, target_realm=req_realm,
-                usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
+                usage_ctx=usage_ctx, allowed_uids=self._routing_uids,
+                fallback_realms=self._routing_fallbacks)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
@@ -12348,12 +12580,13 @@ class Handler(BaseHTTPRequestHandler):
                                     # 必须用转换后的 chat 请求体重开：原始
                                     # Responses 体的会话在 input 字段里，而
                                     # build_trae_body 只读 messages -> 空会话。
-                                    cur2, account, _ = open_upstream(
+                                    cur2, account, _ = open_upstream_any_realm(
                                         chat_req, session_key=session_key,
                                         target_realm=req_realm,
-                                        usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
+                                        usage_ctx=usage_ctx, allowed_uids=self._routing_uids,
+                                        fallback_realms=self._routing_fallbacks)
                                 except TerminalProviderError as terminal:
-                                    pump_exc = terminal
+                                    pump_exc = _exhausted_error(exc, terminal)
                                     break
                                 except Exception as rex:
                                     log("responses reopen failed: %s"
@@ -12407,7 +12640,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account, allowed_uids=self._routing_uids)
+                    holder, account, allowed_uids=self._routing_uids,
+                    fallback_realms=self._routing_fallbacks, usage_ctx=usage_ctx)
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -12422,6 +12656,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000))
                 return self._error(502, "upstream stream error: %s" % exc)
             wall = int((time.time() - t_start) * 1000)
+            # 重开可能换过区：响应头按实际出口
+            self.realm_used = usage_ctx.get("realm") or self.realm_used
             result = chat_to_response(chat_obj, model, custom_names)
             record_usage(model, chat_obj.get("usage"), stream=False,
                          elapsed_ms=wall, fp=fp, account=account.uid,
@@ -12710,9 +12946,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(_st, blocked,
                                    "quota_exceeded" if _st == 429
                                    else "invalid_request_error")
-            upstream, account, _ = open_upstream(payload, session_key=session_key,
-                                                 target_realm=req_realm,
-                                                 usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
+            upstream, account, _ = open_upstream_any_realm(
+                payload, session_key=session_key, target_realm=req_realm,
+                usage_ctx=usage_ctx, allowed_uids=self._routing_uids,
+                fallback_realms=self._routing_fallbacks)
             # #26：记录实际出口（自动路由后可能与 req_realm 不同）→ 响应头可见
             self.realm_used = usage_ctx.get("realm") or req_realm
             self.realm_reason = usage_ctx.get("realm_reason") or ""
@@ -12804,12 +13041,13 @@ class Handler(BaseHTTPRequestHandler):
                                     level="WARN", tag="chat")
                                 time.sleep(attempts)
                                 try:
-                                    cur2, account, _ = open_upstream(
+                                    cur2, account, _ = open_upstream_any_realm(
                                         payload, session_key=session_key,
                                         target_realm=req_realm,
-                                        usage_ctx=usage_ctx, allowed_uids=self._routing_uids)
+                                        usage_ctx=usage_ctx, allowed_uids=self._routing_uids,
+                                        fallback_realms=self._routing_fallbacks)
                                 except TerminalProviderError as terminal:
-                                    pump_exc = terminal
+                                    pump_exc = _exhausted_error(exc, terminal)
                                     break
                                 except Exception as rex:
                                     log("chat reopen failed: %s"
@@ -12869,7 +13107,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result, account = aggregate_with_envelope_retry(
                     upstream, payload, session_key, req_realm, model,
-                    holder, account, allowed_uids=self._routing_uids)
+                    holder, account, allowed_uids=self._routing_uids,
+                    fallback_realms=self._routing_fallbacks, usage_ctx=usage_ctx)
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
@@ -12890,6 +13129,8 @@ class Handler(BaseHTTPRequestHandler):
                              elapsed_ms=int((time.time() - t_start) * 1000))
                 return self._error(502, "upstream stream error: %s" % exc)
             wall = int((time.time() - t_start) * 1000)
+            # 重开可能换过区：响应头按实际出口
+            self.realm_used = usage_ctx.get("realm") or self.realm_used
             first_at = result.get("first_chunk_at")
             first_ms = int((first_at - t_start) * 1000) if first_at else None
             record_usage(model, result.get("usage"), stream=False,

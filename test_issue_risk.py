@@ -460,6 +460,170 @@ class ProviderRiskTests(unittest.TestCase):
                 self.assertEqual(self.first.cooldown_until, self.now + 60)
         self.assertTrue(P.should_retry_envelope(P.UpstreamStatus(429, "temporary throttle"), False, 0))
 
+    # ---- Trae 3004 一类：按模型限额。只冷却该账号的该模型，换号继续；全池冷却才 429 ----
+
+    def assert_limit_terminal(self, handler, path, sse, direct=True):
+        """direct：本次请求真的命中了上游（带上游原文）；否则是全池冷却的短路 429。"""
+        if not sse:
+            self.assertEqual(handler.status, 429)
+            self.assertEqual(handler.retry_after, 7200)
+            self.assertEqual(handler.result["error"]["type"], "rate_limit_error")
+            self.assertEqual(handler.result["error"]["code"], 3004)
+            message = handler.result["error"]["message"]
+        else:
+            self.assertEqual(handler.status, 200)
+            self.assertTrue(handler.ended)
+            terminal = handler.stream_data()[-1]
+            if path.endswith("/responses"):
+                self.assertEqual(terminal["type"], "response.failed")
+                self.assertEqual(terminal["response"]["error"]["code"], "3004")
+                message = terminal["response"]["error"]["message"]
+            elif path.endswith("/messages"):
+                self.assertEqual(terminal["type"], "error")
+                self.assertEqual(terminal["error"]["type"], "rate_limit_error")
+                message = terminal["error"]["message"]
+            else:
+                self.assertEqual(terminal["error"]["code"], 3004)
+                self.assertEqual(terminal["error"]["type"], "rate_limit_error")
+                self.assertEqual(handler.frames[-1], b"data: [DONE]\n\n")
+                message = terminal["error"]["message"]
+        self.assertIn("Trae 3004", message)
+        if direct:
+            self.assertIn("exceeded the rate limit", message)
+        else:
+            self.assertIn("cooldown", message)
+
+    def test_model_limit_3004_cools_only_that_model_and_rotates(self):
+        limit = {"code": 3004, "message": "your requests have exceeded the rate limit"}
+        ok_frames = event("output", response="ok") + event("done")
+        key = P.trae_catalog.resolve_upstream_key(MODEL, realm="intl").lower()
+        for path in PATHS:
+            for streaming in (False, True):
+                for raw in (False, True):
+                    with self.subTest(path=path, streaming=streaming, raw=raw):
+                        self.reset_pool()
+                        first = http_error(429, limit) if raw else io.BytesIO(event("error", **limit))
+                        self.transport.side_effect = [first, io.BytesIO(ok_frames)]
+                        handler = self.request(path, streaming)
+                        self.assertEqual(handler.status, 200, handler.result)
+                        self.assertIn("ok", str(handler.frames) + str(handler.result))
+                        self.assertNotIn("3004", str(handler.frames))
+                        # 重开后新一轮 Anthropic 转换器的 message_start 不重复发给客户端
+                        self.assertEqual(str(handler.frames).count("event: message_start"),
+                                         1 if path.endswith("/messages") and streaming else 0)
+                        self.assertEqual(self.transport.call_count, 2)
+                        self.assertEqual(self.pool.picked, [self.first.uid, self.second.uid])
+                        self.assertEqual(self.first.cooldown_until, 0)
+                        self.assertEqual(self.first.fails, 0)
+                        self.assertEqual(self.first.last_error, "")
+                        self.assertFalse(self.first.ready(MODEL))
+                        self.assertFalse(self.first.ready(MODEL, now=self.now + 7199))
+                        self.assertTrue(self.first.ready(MODEL, now=self.now + 7200))
+                        self.assertTrue(self.first.ready("other-model"))
+                        self.assertEqual(self.first.to_dict()["model_limit_strikes"],
+                                         {key: [1, self.now, 7200, 3004]})
+                        self.assertEqual(self.second.to_dict(),
+                                         dict(self.second_before, last_ok_at=self.now))
+                        # 模型限额与 4008 一样不解绑会话（冷却期选号自动绕过）
+                        self.assertEqual(self.pool.affinity.get("fixture-session"), self.first.uid)
+                        P.record_usage.assert_called()
+
+    def test_model_limit_answers_429_with_retry_after_once_every_account_is_cooling(self):
+        limit = {"code": 3004, "message": "your requests have exceeded the rate limit"}
+        for path in PATHS:
+            for streaming in (False, True):
+                with self.subTest(path=path, streaming=streaming):
+                    self.reset_pool()
+                    self.transport.side_effect = [io.BytesIO(event("error", **limit))
+                                                  for _ in range(3)]
+                    handler = self.request(path, streaming)
+                    self.assert_limit_terminal(handler, path, streaming)
+                    self.assertEqual(self.transport.call_count, 2)
+                    self.assertEqual(self.pool.picked, [self.first.uid, self.second.uid])
+                    for account in (self.first, self.second):
+                        self.assertTrue(account.quota_cooling(MODEL))
+                        self.assertTrue(account.ready("other-model"))
+                        self.assertEqual(account.cooldown_until, 0)
+                    # 下一次请求：全池冷却，不打上游，仍报真正命中的限额码（不是 4008）。
+                    # 这次错误在开流之前就确定了，流式请求也按普通 429 JSON 返回。
+                    self.transport.reset_mock()
+                    self.transport.side_effect = AssertionError("no upstream call expected")
+                    self.assert_limit_terminal(self.request(path, streaming), path, False,
+                                               direct=False)
+                    self.transport.assert_not_called()
+        P.record_usage.assert_not_called()
+
+    def test_real_quota_4008_met_while_rotating_is_still_reported_as_4008(self):
+        for path in PATHS:
+            for streaming in (False, True):
+                with self.subTest(path=path, streaming=streaming):
+                    self.reset_pool()
+                    self.transport.side_effect = [
+                        io.BytesIO(event("error", code=3004, message="rate limit")),
+                        http_error(429, {"code": 4008, "message": SECRET})]
+                    self.assert_quota_terminal(self.request(path, streaming), path, streaming)
+                    self.assertEqual(self.transport.call_count, 2)
+                    self.assertTrue(self.first.quota_cooling(MODEL))
+                    self.assertTrue(self.second.quota_cooling(MODEL))
+
+    def test_model_limit_cooldown_escalates_2h_6h_24h_and_resets(self):
+        account = self.first
+        key = P.trae_catalog.resolve_upstream_key(MODEL, realm="intl").lower()
+        at = self.now
+        for count, window in enumerate(P.trae_accounts.MODEL_LIMIT_COOLDOWNS + (86400,), start=1):
+            # 每次都在上一次冷却刚结束时再次命中 -> 连续命中，逐级升到 24h 后保持
+            with patch.object(P.trae_accounts, "_now", return_value=at):
+                self.assertEqual(account.cool_model_limit(MODEL, 3004), window)
+                self.assertEqual(account.model_limit_code(MODEL), 3004)
+                self.assertFalse(account.ready(MODEL))
+                self.assertTrue(account.ready("other-model"))
+                self.assertFalse(account.ready(MODEL, now=at + window - 1))
+                self.assertTrue(account.ready(MODEL, now=at + window))
+            self.assertEqual(account.to_dict()["model_limit_strikes"][key][:3], [count, at, window])
+            at += window
+        # 落盘：服务重启后递进与未过期的模型冷却都不会清零
+        with patch.object(P.trae_accounts, "_now", return_value=at - 10):
+            with open(account.path, encoding="utf-8") as fh:
+                reloaded = P.trae_accounts.Account(json.load(fh), directory=self.directory)
+            self.assertEqual(reloaded.model_limit_strikes[key][:3], [4, at - 86400, 86400])
+            self.assertFalse(reloaded.ready(MODEL))
+            self.assertTrue(reloaded.ready("other-model"))
+            self.assertEqual(reloaded.quota_cooldown_remaining(MODEL), 10)
+        self.assertFalse(P.should_retry_envelope(P.InvalidToolArguments(), False, 0))
+        # 上一次冷却结束又过了 RESET_GAP 没再命中 -> 视为恢复，重新从 2h 起
+        at += P.trae_accounts.MODEL_LIMIT_RESET_GAP
+        with patch.object(P.trae_accounts, "_now", return_value=at):
+            self.assertIsNone(account.model_limit_code(MODEL))
+            self.assertEqual(account.cool_model_limit(MODEL, 3004), 7200)
+        self.assertEqual(account.model_limit_strikes[key][0], 1)
+        account.clear_error()
+        self.assertEqual(account.model_limit_strikes, {})
+        self.assertTrue(account.ready(MODEL))
+
+    def test_model_limit_hits_during_the_cooldown_are_one_incident(self):
+        """并发里冷却生效前已在途的请求会先后返回 3004：同一次事故，不能逐个升级。"""
+        account = self.first
+        key = P.trae_catalog.resolve_upstream_key(MODEL, realm="intl").lower()
+        start = self.now
+        with patch.object(P.trae_accounts, "_now", return_value=start):
+            self.assertEqual(account.cool_model_limit(MODEL, 3004), 7200)
+        for offset in (3, 150, 7199):
+            with self.subTest(offset=offset), \
+                    patch.object(P.trae_accounts, "_now", return_value=start + offset):
+                self.assertEqual(account.cool_model_limit(MODEL, 3004), 7200)
+                self.assertEqual(account.model_limit_code(MODEL), 3004)
+        self.assertEqual(account.model_limit_strikes[key][0], 1)
+        # 冷却从最后一次命中重新计时：仍是 2 小时
+        self.assertEqual(account.quota_cooldown_remaining(MODEL, now=start + 7199 + 7200 - 1), 1)
+        self.assertTrue(account.ready(MODEL, now=start + 7199 + 7200))
+        # 冷却结束后再命中才算下一次：第 2 档 6h；6h 内再命中同样不升级
+        later = start + 7199 + 7200
+        with patch.object(P.trae_accounts, "_now", return_value=later):
+            self.assertEqual(account.cool_model_limit(MODEL, 3004), 21600)
+        with patch.object(P.trae_accounts, "_now", return_value=later + 60):
+            self.assertEqual(account.cool_model_limit(MODEL, 3004), 21600)
+        self.assertEqual(account.model_limit_strikes[key][:3], [2, later + 60, 21600])
+
     def test_local_quota_guard_still_blocks_before_transport(self):
         self.pool.guard_result = (False, "quota_exceeded", "fixture quota guard")
         with self.assertRaises(P.QuotaBlocked):
@@ -467,6 +631,77 @@ class ProviderRiskTests(unittest.TestCase):
         self.transport.assert_not_called()
         self.assertEqual(self.first.to_dict(), self.first_before)
         self.assertEqual(self.second.to_dict(), self.second_before)
+
+
+class OpenUpstreamAnyRealmTests(unittest.TestCase):
+    """open_upstream_any_realm：只有「按模型限额」会把请求推向兜底区域。"""
+
+    def setUp(self):
+        self.open = self.enterContext(patch.object(
+            P, "open_upstream", side_effect=AssertionError("unmocked open_upstream")))
+        self.enterContext(patch.object(P, "log"))
+
+    def test_only_model_limits_move_the_request_to_fallback_realms(self):
+        ok = (object(), object(), b"")
+        quota = P.ProviderQuota(retry_after=7200)
+        quota.account = object()                # 上游刚返回的 4008：仍是终态
+        exhausted = P.ProviderQuota(retry_after=7200)   # 该区账号全在冷却：等同该区不可用
+        cases = (
+            (P.ProviderRateLimit(3004, "fixture"), ["intl", "cn"]),
+            (exhausted, ["intl", "cn"]),
+            (quota, ["intl"]),
+            (P.ProviderRisk(4015), ["intl"]),
+            (P.UpstreamStatus(502, "fixture transient"), ["intl"]),
+            (RuntimeError("no usable account"), ["intl"]),
+        )
+        for error, expected in cases:
+            with self.subTest(error=type(error).__name__, direct=hasattr(error, "account")):
+                realms = []
+
+                def fake(payload, target_realm=None, _error=error, _realms=realms, **kwargs):
+                    _realms.append(target_realm)
+                    if target_realm == "intl":
+                        raise _error
+                    return ok
+
+                self.open.side_effect = fake
+
+                def request():
+                    return P.open_upstream_any_realm(
+                        PAYLOAD, target_realm="intl", fallback_realms=("cn",))
+
+                if expected[-1] == "cn":
+                    self.assertIs(request(), ok)
+                else:
+                    with self.assertRaises(type(error)) as raised:
+                        request()
+                    self.assertIs(raised.exception, error)
+                self.assertEqual(realms, expected)
+
+    def test_every_realm_limited_raises_the_first_limit_with_the_shortest_wait(self):
+        first = P.ProviderRateLimit(3004, "intl limit")
+        first.retry_after = 21600
+        second = P.ProviderRateLimit(3004, "cn limit")
+        second.retry_after = 7200
+
+        def fake(payload, target_realm=None, **kwargs):
+            raise first if target_realm == "intl" else second
+
+        self.open.side_effect = fake
+        with self.assertRaises(P.ProviderRateLimit) as ctx:
+            P.open_upstream_any_realm(PAYLOAD, target_realm="intl", fallback_realms=("cn",))
+        self.assertIs(ctx.exception, first)
+        self.assertEqual(ctx.exception.retry_after, 7200)
+        self.assertEqual([c.kwargs["target_realm"] for c in self.open.call_args_list], ["intl", "cn"])
+
+        # 没有兜底区域（显式限区的规则 / Key 绑区）：等价于单区 open_upstream
+        self.open.reset_mock()
+        first.retry_after = 21600
+        with self.assertRaises(P.ProviderRateLimit) as ctx:
+            P.open_upstream_any_realm(PAYLOAD, target_realm="intl")
+        self.assertIs(ctx.exception, first)
+        self.assertEqual(ctx.exception.retry_after, 21600)
+        self.assertEqual(self.open.call_count, 1)
 
 
 if __name__ == "__main__":

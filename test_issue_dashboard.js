@@ -389,6 +389,37 @@ check('临期派发：限额字段、offNote 与可见徽标', () => {
   assert.match(blocked, /派发份额/);
 });
 
+check('模型冷却徽标：剩余时长 + 北京时间恢复点（东 8 区）', () => {
+  const helpers = extract('function fmtCstTime(epochSec){', 'var pct = v =>');
+  const { fmtCstTime, fmtRemain, modelCooldownBadges } = new Function(
+    'esc',
+    helpers.replace('var pct = v =>', 'return; var pct = v =>')
+      + '\nreturn { fmtCstTime, fmtRemain, modelCooldownBadges };'
+  )(s => String(s ?? ''));
+  // 东 8 区固定时刻：2026-12-05 00:00:00 CST = epoch 1796400000
+  assert.strictEqual(fmtCstTime(1796400000), '2026-12-05 00:00:00');
+  assert.strictEqual(fmtCstTime(0), '');
+  // 剩余口径：2h 内 mm:ss，1h+ 用「x 小时 y 分」，跨天带「x 天」
+  assert.strictEqual(fmtRemain(7200 - 1), '1 小时 59 分');
+  assert.strictEqual(fmtRemain(86400 * 2 + 7261), '2 天 2 小时 1 分');
+  assert.strictEqual(fmtRemain(90), '1:30');
+  assert.strictEqual(fmtRemain(0), '0:00');
+  // 徽标：显示名 + 剩余 + 业务码；悬停给恢复时间（北京时间）与档位
+  const badges = modelCooldownBadges({ modelCooldowns: [
+    { model: 'Seed-2.1-Turbo', upstreamKey: 'dola-seed-2.0-code', remaining: 7200 - 1,
+      until: 1796400000, reason: 'limit', code: 3004, strikes: 1 },
+    { model: 'GLM-5.3', upstreamKey: 'glm-5.3', remaining: 90,
+      until: 1796400100, reason: 'quota', code: 4008 },
+  ]});
+  assert.match(badges, /Seed-2\.1-Turbo 冷却 1 小时 59 分 \(3004\)/);
+  assert.match(badges, /GLM-5\.3 冷却 1:30/);
+  assert.match(badges, /2026-12-05 00:00:00/);
+  assert.match(badges, /第1档/);
+  // 没有冷却的账号不出任何标记；后端未提供字段时同样安全
+  assert.strictEqual(modelCooldownBadges({ modelCooldowns: [] }), '');
+  assert.strictEqual(modelCooldownBadges({}), '');
+});
+
 test('编辑分组和单账号刷新使用同尾号账号各自的操作标识', async () => {
   // accountRow 的用量三列走同一段联接/渲染辅助函数（usageCell 等），一起切出来
   const usageSource = extract('/* ---- 账号用量三列', 'function accountRow(a){');

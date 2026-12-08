@@ -81,6 +81,11 @@ COOLDOWN_CAP = 900
 BREAKER_AUTH = 300          # 1001 / 401 / 403：凭证类硬错误
 BREAKER_RISK = 1800         # 4019：风控命中，同区出口需要长冷却
 COOLDOWN_RATE = 120         # 429：速率
+# 上游按模型限额（Trae 3004 / 4007 / 4009 / 4021）：只冻结「本账号的该模型」，
+# 同一账号同一模型连续命中时递进 2h -> 6h -> 24h（见 Account.cool_model_limit）。
+MODEL_LIMIT_COOLDOWNS = (7200, 21600, 86400)
+# 上一次冷却结束后又过了这么久还没再命中，视为已恢复，下次重新从 2h 起。
+MODEL_LIMIT_RESET_GAP = 3600
 REFRESH_SKEW = 120          # 兼容旧参数：显式传 skew 时仍按秒级窗口
 # 自动刷新窗口：只剩 24 小时才刷新（token 有效期约 30 天；旧实现见冷却就刷，
 # 导致 INTL 号在风控冷却期间被 model discovery 每 1-2 秒刷一次）。
@@ -124,6 +129,18 @@ def ensure_personal_account(value):
         raise AccountError(ENTERPRISE_UNSUPPORTED_MESSAGE,
                            code="unsupported_enterprise_account", status=400)
     return value
+
+
+def _model_limit_strikes(value):
+    """落盘的按模型限额计数 -> {model_key: [count, at, window, code]}；坏行丢弃。"""
+    rows = {}
+    for key, row in (value.items() if isinstance(value, dict) else ()):
+        try:
+            rows[str(key)] = [int(row[0]), float(row[1]), float(row[2]),
+                              int(row[3]) if len(row) > 3 and row[3] is not None else None]
+        except (TypeError, ValueError, IndexError):
+            continue
+    return rows
 
 
 class RefreshSummary(dict):
@@ -1017,7 +1034,8 @@ class Account(object):
       host / user_region / account / group / enabled / disabled_models / weight /
       note / proxy / last_error / source / added_at / updated_at / last_ok_at /
       last_error_at / cooldown_until / breaker_until / fails / usage /
-      entitlement / usage_updated_at / token_release_at / extra
+      entitlement / usage_updated_at / token_release_at / extra /
+      model_limit_strikes（按模型限额的连续命中计数与业务码，供 2h/6h/24h 递进）
 
     出口：proxy_own 是账号级出口（落盘）；proxy/egress 属性读「实际出口」
     ＝ 账号级 > 区域兜底（settings 的 proxy 字段）> 空 = 直连。
@@ -1093,6 +1111,7 @@ class Account(object):
                             if isinstance(data.get("entitlement"), dict) else None)
         self.usage_updated_at = normalize_epoch(data.get("usage_updated_at"))
         self.extra = data.get("extra") if isinstance(data.get("extra"), dict) else {}
+        self.model_limit_strikes = _model_limit_strikes(data.get("model_limit_strikes"))
         # 账号级出口（落盘，空 = 走区域兜底 / 直连）
         try:
             self.proxy_own = normalize_proxy(data.get("proxy") or data.get("egress"))
@@ -1100,9 +1119,14 @@ class Account(object):
             self.proxy_own = ""
         self.proxy_source = "account" if self.proxy_own else "none"
 
-        # 运行期状态（不落盘）
+        # 运行期状态（不落盘；但落盘的按模型限额若仍在冷却窗内，重启后自动恢复）
         self.model_cooldowns = {}
-        self.quota_cooldowns = {}
+        now = _now()
+        self.quota_cooldowns = {
+            key: row[1] + row[2]
+            for key, row in self.model_limit_strikes.items()
+            if row[1] + row[2] > now
+        }
         self.inflight = 0
         self._proxy_effective = ""
         self._lock = threading.RLock()
@@ -1112,7 +1136,7 @@ class Account(object):
 
     # -- 持久化 ----------------------------------------------------------
     def to_dict(self):
-        return {
+        data = {
             "uid": self.uid,
             "realm": self.realm,
             "token": self.token,
@@ -1144,6 +1168,10 @@ class Account(object):
             "token_release_at": self.token_release_at,
             "extra": self.extra,
         }
+        if self.model_limit_strikes:
+            data["model_limit_strikes"] = {
+                key: list(row) for key, row in self.model_limit_strikes.items()}
+        return data
 
     def to_desktop_dict(self):
         """桌面结构（交给 trae_client 的协议层对象）。"""
@@ -1453,17 +1481,111 @@ class Account(object):
         key = resolve_upstream_key(model, realm=self.realm).lower()
         return max(0, self.quota_cooldowns.get(key, 0.0) - (now or _now()))
 
-    def cool_quota(self, model, seconds):
+    def cool_quota(self, model, seconds, now=None):
         from trae_catalog import resolve_upstream_key
 
         key = resolve_upstream_key(model, realm=self.realm).lower()
         with self._lock:
-            now = _now()
+            now = _now() if now is None else now
             self.quota_cooldowns = {
                 model_key: deadline for model_key, deadline in self.quota_cooldowns.items()
                 if deadline > now
             }
             self.quota_cooldowns[key] = max(self.quota_cooldowns.get(key, 0.0), now + seconds)
+
+    def cool_model_limit(self, model, code=None, now=None):
+        """上游按模型限额（Trae 3004 一类）：只冻结本账号的该模型，返回本次冷却秒数。
+
+        与 cool_quota 写同一个 quota_cooldowns（选号跳过、Retry-After 口径不变），
+        另按「冷却结束后再命中」递进：2h -> 6h -> 24h。上一次冷却还没结束又命中，
+        只可能是并发里已在途的请求（冷却生效前发出的），算同一次事故——不升级，
+        只把冷却从这一刻重新计时。上一次冷却结束又过了 MODEL_LIMIT_RESET_GAP
+        还没再命中，视为恢复，重新从 2h 起。计数与业务码落盘，服务重启不会把
+        递进清零。账号的其它模型不受影响。
+        """
+        from trae_catalog import resolve_upstream_key
+
+        key = resolve_upstream_key(model, realm=self.realm).lower()
+        with self._lock:
+            now = _now() if now is None else now
+            strikes = {}
+            for name, row in (self.model_limit_strikes or {}).items():
+                try:
+                    count, at, window = int(row[0]), float(row[1]), float(row[2])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if now - at < window + MODEL_LIMIT_RESET_GAP:
+                    strikes[name] = [count, at, window, row[3] if len(row) > 3 else None]
+            previous = strikes.get(key)
+            if previous and now < previous[1] + previous[2]:
+                count = previous[0]          # 冷却未结束又命中：同一次事故，不升级
+            else:
+                count = (previous[0] if previous else 0) + 1
+            window = MODEL_LIMIT_COOLDOWNS[min(count, len(MODEL_LIMIT_COOLDOWNS)) - 1]
+            strikes[key] = [count, now, window, code]
+            self.model_limit_strikes = strikes
+            self.cool_quota(model, window, now=now)
+            self.save()
+        return window
+
+    def model_limit_code(self, model, now=None):
+        """该模型正处于「按模型限额」冷却时返回其业务码（3004 一类），否则 None。"""
+        from trae_catalog import resolve_upstream_key
+
+        key = resolve_upstream_key(model, realm=self.realm).lower()
+        row = (self.model_limit_strikes or {}).get(key)
+        if not row or len(row) < 4:
+            return None
+        now = _now() if now is None else now
+        try:
+            at, window = float(row[1]), float(row[2])
+        except (TypeError, ValueError):
+            return None
+        return row[3] if at <= now < at + window else None
+
+    def model_cooldowns_view(self, now=None):
+        """看板用：仍在冷却中的「本账号的模型」列表，按剩余时间升序。
+
+        每行：model（官方显示名）/ upstreamKey / remaining / until / reason
+        （quota=4008 额度用尽；limit=3004 一类按模型限额；throttle=普通 429）/
+        code / strikes（限额第几档）。账号级冷却不在这里（见 cooldownFor）。
+        """
+        from trae_catalog import display_names
+
+        now = _now() if now is None else now
+        rows = {}
+        for key, deadline in (self.quota_cooldowns or {}).items():
+            remaining = deadline - now
+            if remaining <= 0:
+                continue
+            code = self.model_limit_code(key, now=now)
+            rows[key] = {
+                "upstreamKey": key, "remaining": round(remaining), "until": deadline,
+                "reason": "limit" if code else "quota", "code": code or 4008,
+                "strikes": None,
+            }
+        for name, row in (self.model_limit_strikes or {}).items():
+            entry = rows.get(name)
+            if entry is not None and len(row) >= 3:
+                try:
+                    entry["strikes"] = int(row[0])
+                except (TypeError, ValueError):
+                    pass
+        for name, deadline in (self.model_cooldowns or {}).items():
+            remaining = deadline - now
+            if remaining <= 0 or name in rows:
+                continue
+            rows[name] = {
+                "upstreamKey": name, "remaining": round(remaining), "until": deadline,
+                "reason": "throttle", "code": 429, "strikes": None,
+            }
+        names = display_names(self.realm)
+        for key, entry in rows.items():
+            # display_names 以 upstream_key 原样大小写为键；冷却键一律小写，双向找
+            entry["model"] = (names.get(key) or names.get(key.lower())
+                              or next((v for k, v in names.items()
+                                       if k.lower() == key), key))
+        return sorted(rows.values(), key=lambda r: (r["until"], r["model"]))
 
     def in_cooldown(self, now=None):
         now = now or _now()
@@ -1571,6 +1693,7 @@ class Account(object):
         self.breaker_until = 0.0
         self.model_cooldowns = {}
         self.quota_cooldowns = {}
+        self.model_limit_strikes = {}
         self.save()
 
     # -- 刷新（委托 trae_client，轮换原子回写）----------------------------
@@ -1868,6 +1991,7 @@ class Account(object):
             "lastOkAt": self.last_ok_at or None,
             "cooldownFor": round(max(0.0, self.cooldown_until - now)) or None,
             "breakerFor": round(max(0.0, self.breaker_until - now)) or None,
+            "modelCooldowns": self.model_cooldowns_view(now=now),
             "fails": int(self.fails),
             "inflight": int(self.inflight),
             "source": self.source,

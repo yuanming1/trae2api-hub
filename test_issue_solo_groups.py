@@ -372,6 +372,58 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
             self.assertEqual(handler._effective_realm(model), "cn")
             choose.assert_not_called()
 
+    def test_auto_rule_model_limit_falls_back_to_the_other_realm(self):
+        model = "Seed-2.1-Turbo"
+        pool = P.trae_accounts.AccountPool(P.ACCOUNTS_DIR)
+        cn, intl = [
+            P.trae_accounts.Account({"uid": realm, "realm": realm, "token": "fixture-token"},
+                                    directory=P.ACCOUNTS_DIR)
+            for realm in ("cn", "intl")
+        ]
+        pool.accounts.extend((cn, intl))
+        P.trae_routing.save_rules(P.ACCOUNTS_DIR, [{"model": model}])
+        realms = []
+
+        def raw(payload, target_realm=None, **kwargs):
+            realms.append(target_realm)
+            if target_realm == "intl":
+                limit = P.ProviderRateLimit(3004, "fixture rate limit")
+                P._note_provider_quota(intl, limit, model)
+                raise limit
+            raise RuntimeError("raw fixture intentionally stopped")
+
+        self.raw.side_effect = raw
+        choose = mock.Mock(side_effect=lambda options: options[-1])
+        with mock.patch.multiple(P, POOL=pool, CURRENT_REALM="cn"), \
+                mock.patch.object(P.random, "choice", choose):
+            status, body = self.post("/v1/chat/completions", model)
+            self.assertEqual(status, 502, body)  # fixture stops before upstream I/O
+            self.assertEqual(realms, ["intl", "cn"])
+            self.assertTrue(intl.quota_cooling(model))
+            self.assertTrue(intl.ready("other-model"))
+
+            # intl 的该模型已冷却：后续请求只剩 cn 可选，也就没有兜底区域
+            handler = object.__new__(P.Handler)
+            handler.path = "/v1/chat/completions"
+            handler.headers = {}
+            handler.key_entry = {}
+            self.assertEqual(handler._effective_realm(model), "cn")
+            self.assertEqual(handler._routing_fallbacks, ())
+            self.assertEqual(choose.call_args_list, [mock.call(["cn", "intl"]), mock.call(["cn"])])
+
+            # 显式限区的规则没有兜底区域：直接 429，带命中的限额码
+            P.trae_routing.save_rules(P.ACCOUNTS_DIR, [{"model": model, "realm": "intl"}])
+            handler._effective_realm(model)
+            self.assertEqual(handler._routing_fallbacks, ())
+            realms.clear()
+            self.raw.reset_mock()
+            status, body = self.post("/v1/chat/completions", model)
+            self.assertEqual(status, 429, body)
+            error = json.loads(body)["error"]
+            self.assertEqual((error["code"], error["type"]), (3004, "rate_limit_error"))
+            self.assertEqual(realms, ["intl"])
+        self.assertEqual(choose.call_count, 2)
+
     def test_solo_4008_cools_the_model_without_an_advanced_rule(self):
         model = "Seed-2.1-Turbo"
         pool = P.trae_accounts.AccountPool(P.ACCOUNTS_DIR)

@@ -519,7 +519,7 @@ _AUTH_CODES = {1001, 401, 403}
 _PARAM_CODES = {4001, 400}
 _RISK_CODES = {4015, 4019}
 _MODEL_CODES = {4023, 3003}
-_RATE_CODES = {429}
+_RATE_CODES = {429, 3004, 4007, 4009, 4021}
 _NETWORK_CODES = {"network", "timeout", "idle_timeout", "connection", "bad_json",
                   "http_error", "remote_disconnected"}
 _AUTH_NAMES = {"auth", "unauthorized", "forbidden", "no_token",
