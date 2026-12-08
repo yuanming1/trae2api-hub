@@ -7516,9 +7516,17 @@ function accountGuardBadge(a){
       text: '单模型 Token：已暂停（' + blockedModels.length + ' 个模型受限：' + blockedModels.slice(0, 3).join('、') + '）' });
   }
   if(Number(a.expiringWindowDays) > 0){
-    extras.push('临期优先窗口 ' + a.expiringWindowDays + ' 天' + (a.inExpiringWindow ? '（本号在窗口内，优先派发）' : ''));
+    const share = Math.round(Number(a.drainShare || 0) * 10) / 10;
+    const proportional = a.drainMode === 'proportional' && a.inExpiringWindow;
+    extras.push('临期优先窗口 ' + a.expiringWindowDays + ' 天'
+      + (proportional ? ('（本号在窗口内，派发份额 ' + share + '%）')
+         : (a.inExpiringWindow ? '（本号在窗口内，优先派发）' : '')));
   }
   const title = esc(parts.map(p => p.text).concat(extras).join('；') || '所有护栏阈值均为 0：未启用');
+  // 临期派发不是护栏（不拦请求），但「本号正在被优先/按份额派发」必须可见，不能只躺在 title 里
+  if(a.inExpiringWindow && Number(a.expiringWindowDays) > 0 && !parts.length){
+    return '<span class="badge ok" title="' + title + '">临期派发</span>';
+  }
   if(!parts.length) return '<span class="badge off" title="' + title + '">未启用</span>';
   if(parts.some(p => p.state === 'blocked')) return '<span class="badge bad" title="' + title + '">已暂停</span>';
   if(parts.some(p => p.state === 'unknown')) return '<span class="badge warn" title="' + title + '">未知</span>';
@@ -9741,6 +9749,9 @@ var LIMIT_FIELDS = [
     hint: '同一账号对同一个模型的当日 token 用量达到该值后，只暂停该模型的接单，其余模型照常。单位是 token。' },
   { key: 'expiring_window_days', label: '临期优先窗口', unit: '天', step: 1,
     hint: '新派发优先选择在该天数内有积分余额到期的可用账号。已绑定的会话沿用可用的原账号。0 = 关闭优先。' },
+  { key: 'expiring_max_share', label: '临期账号派发上限', unit: '%', step: 5,
+    hint: '填 1~99 时，临期窗口内的账号合计最多承接该比例的新派发：按「到期前需消耗的积分/小时 ÷ 区域近期速率」分配，到期越早份额越大，其余流量按原权重分给其它账号。0 或 ≥100 = 不设上限，沿用「优先派发给临期账号」。只影响新会话的选号，已绑定会话不变。',
+    offNote: '0 = 不设上限（优先派发给临期账号）' },
 ];
 var LIMIT_SCOPES = [
   { scope: 'global', prefix: '全局默认' },
@@ -9750,14 +9761,14 @@ var LIMIT_SCOPES = [
 var limitElId = (scope, key) => 'lim-' + scope + '-' + key;
 var LIMITS_LOADED = false;   // GET /settings 是否已带回 limits：没读到就不允许保存，避免把已有阈值覆盖成 0
 
-function limitNote(scope, unit, globalValue, raw){
-  if(scope === 'global') return globalValue > 0 ? ('全局阈值 ' + globalValue + ' ' + unit) : '0 = 关闭这条护栏';
+function limitNote(scope, unit, globalValue, raw, offNote){
+  // offNote：global 为 0 的含义因护栏而异（关闭 / 不设上限），由字段自己说明；没给就维持原文案
+  if(scope === 'global') return globalValue > 0 ? ('全局阈值 ' + globalValue + ' ' + unit) : (offNote || '0 = 关闭这条护栏');
   if(raw === null || raw === undefined) {
-    return globalValue > 0
-      ? ('继承全局 ' + globalValue + ' ' + unit)
-      : '继承全局（global 为 0 → 本区域关闭）';
+    if(globalValue > 0) return '继承全局 ' + globalValue + ' ' + unit;
+    return offNote ? ('继承全局（' + offNote + '）') : '继承全局（global 为 0 → 本区域关闭）';
   }
-  return Number(raw) === 0 ? '关闭（本区域不启用）' : ('本区域独立限额 ' + raw + ' ' + unit);
+  return Number(raw) === 0 ? (offNote || '关闭（本区域不启用）') : ('本区域独立限额 ' + raw + ' ' + unit);
 }
 
 function renderLimits(limits){
@@ -9791,7 +9802,7 @@ function renderLimits(limits){
       return '<td style="text-align:left">'
         + input
         + '<div data-note-for="' + limitElId(s.scope, f.key) + '" style="font-size:11px;color:var(--dim);margin-top:3px;line-height:1.4">'
-        + limitNote(s.scope, f.unit, globalValue, raw) + '</div>'
+        + limitNote(s.scope, f.unit, globalValue, raw, f.offNote) + '</div>'
         + '</td>';
     }).join('');
     return '<tr>'
@@ -9814,7 +9825,7 @@ function syncLimitNotes(){
       if(!el || !note) return;
       const blank = (el.value === '');
       if(blank) el.placeholder = '继承全局 ' + globalValue;
-      note.textContent = limitNote(scope, f.unit, globalValue, blank ? null : el.value);
+      note.textContent = limitNote(scope, f.unit, globalValue, blank ? null : el.value, f.offNote);
     });
   });
 }

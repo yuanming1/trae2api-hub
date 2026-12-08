@@ -599,7 +599,7 @@ class PanelSessions(object):
 # （.team/_gap/03-candidate-deep-dive.md R4），不给任何非零默认。
 LIMIT_KEYS = ("reserve_credits", "daily_token_limit",
               "daily_credit_limit", "model_daily_token_limit",
-              "expiring_window_days")
+              "expiring_window_days", "expiring_max_share")
 LIMIT_REALMS = ("intl", "cn")
 LIMIT_SCOPES = ("global",) + LIMIT_REALMS
 LIMITS_KEY = "limits"

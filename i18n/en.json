@@ -4,7 +4,7 @@
     "name": "English",
     "dir": "ltr",
     "order": 10,
-    "version": 19
+    "version": 22
   },
   "messages": {
     "剩余 / 总额度": "Remaining / total credits",
@@ -338,6 +338,11 @@
     "虚拟机": "VM",
     "合计积分余额（全部账号）": "Total credit balance (all accounts)",
     "临期优先窗口": "Expiring-first window",
+    "临期派发": "Expiring drain",
+    "临期账号派发上限": "Expiring-account dispatch cap",
+    "填 1~99 时，临期窗口内的账号合计最多承接该比例的新派发：按「到期前需消耗的积分/小时 ÷ 区域近期速率」分配，到期越早份额越大，其余流量按原权重分给其它账号。0 或 ≥100 = 不设上限，沿用「优先派发给临期账号」。只影响新会话的选号，已绑定会话不变。": "When set to 1~99, accounts inside the expiring window together receive at most this share of new dispatches: it is split by \"credits needed per hour before expiry ÷ recent realm rate\", earlier expiry gets a larger share, and the remaining traffic goes to other accounts by their original weights. 0 or ≥100 = no cap: expiring accounts keep priority. Only affects account selection for new sessions; bound sessions are unchanged.",
+    "0 = 不设上限（优先派发给临期账号）": "0 = no cap (expiring accounts get priority)",
+    "继承全局（0 = 不设上限（优先派发给临期账号））": "Inherits the global value (0 = no cap; expiring accounts get priority)",
     "登录新账号 (OAuth)": "Add an account (OAuth)",
     "每日 Token 限额": "Daily token cap",
     "每日积分限额": "Daily credit cap",
@@ -877,6 +882,7 @@
     "颜色主题: {0}": "Color theme: {0}",
     "跟随系统 (当前{0})": "Follow system (currently {0})",
     "临期优先窗口 {0} 天（本号在窗口内，优先派发）": "Expiring-first window: {0} days (this account is inside the window and gets priority)",
+    "临期优先窗口 {0} 天（本号在窗口内，派发份额 {1}%）": "Expiring-first window: {0} days (this account is inside the window; dispatch share {1}%)",
     "临期优先窗口 {0} 天": "Expiring-first window: {0} days",
     "近 {0} 天": "Last {0} days",
     "近 {0} 小时": "Last {0} hours",

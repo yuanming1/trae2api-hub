@@ -354,6 +354,41 @@ check('关键模态框 id 唯一', () => {
   });
 });
 
+check('临期派发：限额字段、offNote 与可见徽标', () => {
+  const fields = extract('var LIMIT_FIELDS = [', '];');
+  assert.match(fields, /key: 'expiring_max_share'/);
+  assert.match(fields, /offNote: '0 = 不设上限（优先派发给临期账号）'/);
+
+  const noteSrc = extract('function limitNote(', '\n}\n');
+  const limitNote = new Function(noteSrc + '\n}\nreturn limitNote;')();
+  assert.strictEqual(limitNote('global', '%', 0, 0, '0 = 不设上限'), '0 = 不设上限');
+  assert.strictEqual(limitNote('global', '%', 50, 50, '0 = 不设上限'), '全局阈值 50 %');
+  assert.strictEqual(limitNote('cn', '%', 0, null, '0 = 不设上限'), '继承全局（0 = 不设上限）');
+  assert.strictEqual(limitNote('cn', '%', 50, 0, '0 = 不设上限'), '0 = 不设上限');
+  assert.strictEqual(limitNote('global', '积分点数', 0, 0), '0 = 关闭这条护栏');
+  assert.strictEqual(limitNote('cn', '积分点数', 50, 0), '关闭（本区域不启用）');
+  assert.strictEqual(limitNote('cn', '积分点数', 0, null), '继承全局（global 为 0 → 本区域关闭）');
+
+  const badgeSrc = extract('function accountGuardBadge(a){', '\n}\n');
+  const badge = new Function('esc', 'fmt', badgeSrc + '\n}\nreturn accountGuardBadge;')(
+    s => String(s ?? ''), n => n ?? 0);
+  const proportional = badge({ expiringWindowDays: 7, inExpiringWindow: true,
+    drainMode: 'proportional', drainShare: 37.5 });
+  assert.match(proportional, />临期派发</);
+  assert.match(proportional, /派发份额 37\.5%/);
+  assert.doesNotMatch(proportional, /优先派发/);
+  const legacy = badge({ expiringWindowDays: 7, inExpiringWindow: true, drainMode: 'legacy', drainShare: 0 });
+  assert.match(legacy, />临期派发</);
+  assert.match(legacy, /优先派发/);
+  assert.doesNotMatch(legacy, /派发份额/);
+  assert.match(badge({ expiringWindowDays: 7, inExpiringWindow: false, drainMode: 'proportional' }), />未启用</);
+  assert.match(badge({}), />未启用</);
+  const blocked = badge({ expiringWindowDays: 7, inExpiringWindow: true, drainMode: 'proportional',
+    reserveCredits: 100, reserveBlocked: true, credits: { remain: 5 } });
+  assert.match(blocked, />已暂停</);
+  assert.match(blocked, /派发份额/);
+});
+
 test('编辑分组和单账号刷新使用同尾号账号各自的操作标识', async () => {
   const rowSource = extract('function accountRow(a){', '// issue #69：账号备注');
   const row = new Function('esc', 'USAGE_BY_ACCOUNT', 'teamBadge', 'checkinBadge',

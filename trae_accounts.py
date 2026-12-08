@@ -88,12 +88,17 @@ REFRESH_AHEAD = 24 * 3600
 # 刷新失败退避：10 分钟起，按连续失败加倍，最多 1 小时（时钟取 last_error_at）
 REFRESH_FAIL_BACKOFF = 600
 REFRESH_FAIL_BACKOFF_MAX = 3600
+# 临期积分按份额派发：份额 = need × DRAIN_SAFETY / 区域速率（need 的分母不低于
+# DRAIN_MIN_HOURS，免得到期前几分钟 need 爆表）；区域速率按 DRAIN_RATE_TTL 缓存。
+DRAIN_SAFETY = 1.5
+DRAIN_MIN_HOURS = 1.0
+DRAIN_RATE_TTL = 60.0
 
 TOKEN_PREFIX_KEEP = 3
 
-# 账号限额与临期调度设置（trae_settings.limits_data 的键）。
+# 账号限额与临期调度设置（trae_settings.limits_data 的键；与 trae_settings.LIMIT_KEYS 同步）。
 LIMIT_KEYS = ("reserve_credits", "daily_token_limit", "daily_credit_limit",
-              "model_daily_token_limit", "expiring_window_days")
+              "model_daily_token_limit", "expiring_window_days", "expiring_max_share")
 LIMIT_SCOPES = ("global", "intl", "cn")
 LEDGER_CACHE_TTL = 5.0          # usage.jsonl 合计缓存（秒）
 
@@ -1990,6 +1995,7 @@ class AccountPool(object):
         self._oauth_manager = None
         self.affinity = SessionAffinity()
         self._weights = {}
+        self._rate_cache = {}      # realm -> (now, 积分/小时)，见 _realm_credit_rate
         # 区域出口覆盖（运行期）：{"cn": "...", "intl": "...", "global": "..."}
         self.proxies = {}
         self._settings_doc = None
@@ -2074,9 +2080,50 @@ class AccountPool(object):
             realm = str(realm).lower()
             return [a for a in self.accounts if a.realm == realm]
 
+    def drain_view(self, realm=None, now=None):
+        """看板用：每个可路由账号的临期/派发视图（不发上游）。
+
+        份额按区域分别算（一个区域是 legacy 不影响另一个）；只看启用且 ready 的号。
+        """
+        now = now or _now()
+        accounts = [a for a in self.by_realm(realm) if a.enabled and a.ready(now=now)]
+        packs = {a.uid: self._expiring_packs(a, now) for a in accounts}
+        plans = {}
+        for realm_key in {a.realm for a in accounts}:
+            group = [a for a in accounts if a.realm == realm_key]
+            plans[realm_key] = self._drain_plan(group, packs, now)
+        rows = {}
+        for a in accounts:
+            mine = packs[a.uid]
+            days = self.limit_for("expiring_window_days", a.realm)
+            cap = min(100, self.limit_for("expiring_max_share", a.realm))
+            proportional = days > 0 and 0 < cap < 100
+            _, shares = plans[a.realm]
+            rows[a.uid] = {
+                "expiringWindowDays": days,
+                "inExpiringWindow": bool(mine),
+                "drainMode": "off" if days <= 0 else ("proportional" if proportional else "legacy"),
+                "drainShare": (round(100.0 * shares.get(a.uid, 0.0), 1)
+                               if proportional else 0.0),
+                "drainNeedPerHour": round(self._drain_need(mine, now), 2) if mine else 0.0,
+                "drainRatePerHour": (round(self._realm_credit_rate(a.realm, now), 2)
+                                     if mine and proportional else 0.0),
+            }
+        return rows
+
     def list_public(self, realm=None, now=None):
         now = now or _now()
-        return [self._apply_egress(a).public(now=now) for a in self.by_realm(realm)]
+        accounts = self.by_realm(realm)
+        try:
+            drain = self.drain_view(realm, now=now)
+        except Exception:
+            drain = {}       # 视图 bug 不能让 /accounts 整体 500
+        views = []
+        for a in accounts:
+            view = self._apply_egress(a).public(now=now)
+            view.update(drain.get(a.uid, {}))
+            views.append(view)
+        return views
 
     @staticmethod
     def _health_bucket():
@@ -2340,16 +2387,26 @@ class AccountPool(object):
         return account.public()
 
     # -- 选号 ------------------------------------------------------------
-    def _weighted_pick(self, candidates):
-        """平滑加权轮转（nginx smooth WRR）：等权时退化为严格轮转。"""
+    def _weighted_pick(self, candidates, weights=None):
+        """平滑加权轮转（nginx smooth WRR）：等权时退化为严格轮转。
+
+        weights 给定时按 uid 取本次权重（缺的回落 a.weight），否则沿用 a.weight。
+        """
         if not candidates:
             return None
-        weights = [max(0.0001, float(a.weight or 1.0)) for a in candidates]
-        total = sum(weights) or 1.0
+
+        def _w(account):
+            raw = weights.get(account.uid) if weights is not None else None
+            if raw is None:
+                raw = account.weight or 1.0
+            return max(0.0001, float(raw))
+
+        ws = [_w(a) for a in candidates]
+        total = sum(ws) or 1.0
         with self._lock:
             best_i, best_cur = 0, None
             for i, account in enumerate(candidates):
-                cur = self._weights.get(account.uid, 0.0) + weights[i]
+                cur = self._weights.get(account.uid, 0.0) + ws[i]
                 if best_cur is None or cur > best_cur:
                     best_i, best_cur = i, cur
             winner = candidates[best_i]
@@ -2360,22 +2417,99 @@ class AccountPool(object):
                     self._weights.pop(uid, None)
         return winner
 
-    def _credits_expire_within_window(self, account, now):
+    def _expiring_packs(self, account, now):
+        """窗口内仍有余额的积分包 → [(remain, expires_at)]（到期升序）；窗口关闭 → []。"""
         days = self.limit_for("expiring_window_days", account.realm)
         if days <= 0:
-            return False
+            return []
         from trae_tasks import credit_packs
 
         deadline = now + days * 86400
-        return any(pack["remain"] > 0 and now < pack["expires_at"] <= deadline
-                   for pack in credit_packs(account, now=now))
+        return [(float(pack["remain"]), int(pack["expires_at"]))
+                for pack in credit_packs(account, now=now)
+                if pack["remain"] > 0 and now < pack["expires_at"] <= deadline]
+
+    def _credits_expire_within_window(self, account, now):
+        return bool(self._expiring_packs(account, now))
+
+    def _realm_credit_rate(self, realm, now):
+        """区域总积分消耗（积分/小时）：各账号 24h 估算之和 / 24，缓存 DRAIN_RATE_TTL。
+
+        没有样本的账号贡献 0；整个区域都没有样本时返回 0.0（= 未知）。
+        """
+        key = str(realm or "all").lower()
+        with self._lock:
+            hit = self._rate_cache.get(key)
+        if hit and 0 <= now - hit[0] < DRAIN_RATE_TTL:
+            return hit[1]
+        from trae_tasks import estimated_daily_credit_usage
+
+        rate = sum(estimated_daily_credit_usage(a, now)
+                   for a in self.by_realm(realm)) / 24.0
+        with self._lock:
+            self._rate_cache[key] = (now, rate)
+        return rate
+
+    @staticmethod
+    def _drain_need(packs, now):
+        """到期前需要消耗的积分/小时：各包 remain ÷ 剩余小时（下限 DRAIN_MIN_HOURS）。"""
+        return sum(remain / max(DRAIN_MIN_HOURS, (expires_at - now) / 3600.0)
+                   for remain, expires_at in packs)
+
+    def _drain_plan(self, pool, packs, now):
+        """临期账号的新派发份额 → (legacy, {uid: share})。
+
+        legacy=True：expiring_max_share 未设上限（0 / ≥100），调用方沿用旧的优先派发。
+        比例模式：按区域分组，临期号合计最多瓜分 cap%；组内按最近到期时间排序（EDF），
+        依次取 min(剩余预算, need × DRAIN_SAFETY / 区域速率)；速率未知时视为要满。
+        """
+        groups = {}
+        for account in pool:
+            if packs.get(account.uid):
+                groups.setdefault(account.realm, []).append(account)
+        if not groups:
+            return True, {}
+        caps = {realm: min(100, self.limit_for("expiring_max_share", realm))
+                for realm in groups}
+        if any(cap <= 0 or cap >= 100 for cap in caps.values()):
+            return True, {}
+        shares = {}
+        for realm, accounts in groups.items():
+            budget = caps[realm] / 100.0
+            rate = self._realm_credit_rate(realm, now)
+            rows = sorted(
+                ((min(exp for _, exp in packs[a.uid]), a.uid, a) for a in accounts),
+                key=lambda row: (row[0], row[1]))
+            for _, _, account in rows:
+                wanted = (1.0 if rate <= 0 else
+                          min(1.0, self._drain_need(packs[account.uid], now) * DRAIN_SAFETY / rate))
+                share = min(budget, wanted)
+                shares[account.uid] = share
+                budget -= share
+        return False, shares
+
+    @staticmethod
+    def _drain_weights(pool, shares):
+        """临期号权重 = 份额；其余号按原权重瓜分 1 − Σ份额；全是临期号时份额归一到 1。"""
+        others = [a for a in pool if a.uid not in shares]
+        if not others:
+            total = sum(shares.values()) or 1.0
+            return {a.uid: shares[a.uid] / total for a in pool}
+        used = min(1.0, sum(shares.values()))
+        base = {a.uid: max(0.0001, float(a.weight or 1.0)) for a in others}
+        base_total = sum(base.values()) or 1.0
+        weights = dict(shares)
+        weights.update({uid: (1.0 - used) * w / base_total for uid, w in base.items()})
+        return weights
 
     def pick(self, realm=None, exclude=None, model=None, session_key=None,
              now=None, ignore_inflight=False, allowed_uids=None):
         """选一个可用账号。
 
         已绑定的可用会话沿用原账号。其余请求在可用、未饱和的账号中
-        优先选择有临期积分余额的账号，再按权重轮转。
+        选择有临期积分余额的账号：expiring_max_share 为 1~99 时按份额派发
+        （见 _drain_plan，到期越早份额越大，合计不超过上限），否则优先派发给
+        临期账号，再按权重轮转。
         全部饱和时返回 None（并发上限是硬闸门：调用方据此返回 429/503，
         或在已知会立刻占用 slot 的场景传 ignore_inflight=True 自行把关）。
         """
@@ -2399,8 +2533,14 @@ class AccountPool(object):
             return None
         if not ignore_inflight:
             pool = [a for a in pool if not self._saturated(a)]
-        expiring = [a for a in pool if self._credits_expire_within_window(a, now)]
-        chosen = self._weighted_pick(expiring or pool)
+        packs = {a.uid: self._expiring_packs(a, now) for a in pool}
+        expiring = [a for a in pool if packs[a.uid]]
+        if not expiring:
+            chosen = self._weighted_pick(pool)
+        else:
+            legacy, shares = self._drain_plan(pool, packs, now)
+            chosen = (self._weighted_pick(expiring) if legacy
+                      else self._weighted_pick(pool, self._drain_weights(pool, shares)))
         if chosen is not None and session_key:
             self.affinity.bind(session_key, chosen.uid)
         return self._apply_egress(chosen)
