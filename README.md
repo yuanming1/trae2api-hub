@@ -59,6 +59,7 @@
 - 会话亲和：同一对话优先固定账号，提升上游 prompt cache 命中
 - 额度快照：解析 `notify_usage`，提供 `/quota`、`/v1/quota`
 - **额度预警 + 自动降级**：额度耗尽或模型需升级时，自动切到备用模型/出口，响应头 `X-Trae-Degraded`
+- **临期积分按份额派发**：`expiring_window_days` 圈定临期账号后，`expiring_max_share`（1~99）限制它们合计最多承接的新派发比例，份额按「到期前需消耗的积分/小时 ÷ 区域近期速率」分配、到期越早越大，其余流量照原权重给其它账号；留 0 保持「优先派发给临期账号」。只影响新会话选号，已绑定会话不变。
 
 ### API Key 治理
 
@@ -79,6 +80,8 @@
 ### 运维与部署
 
 - 7×24 定时任务：Token 保活、用量刷新、签到、模型探测
+- 看板可改每日随机签到窗口（北京时间 `HH:MM`）与账号间隔抖动：`POST /scheduler/config`，`GET /scheduler` 回读，非法值 400
+- 看板「API 等价花费」：按 OpenRouter 公开价折算的参考花费，手填价可覆盖（见「API 等价花费」一节）
 - 配置备份 / 恢复：`GET /config/export`、`POST /config/restore`
 - 单进程、标准库实现，CN/INTL 推理链路零 pip 依赖
 - Docker Compose / GHCR 多架构镜像（amd64 + arm64）
@@ -278,6 +281,8 @@ Retry-After: 7200
 }
 `§
 
+上游按模型限额（Trae `3004` / `4007` / `4009` / `4021`，表现为 `We're sorry, your requests have exceeded the rate limit`）只冷却**命中账号的该模型**，账号的其它模型照常可用。网关当场换同区其它账号继续本次请求；模型规则不限区（自动双区）时，本区的该模型全部冷却后换另一个区。所有账号的该模型都在冷却时才返回 **HTTP 429**（`type: rate_limit_error`，`code` 为命中的业务码），`Retry-After` 为池内最短剩余冷却。同一账号同一模型每次冷却结束后再次命中，冷却递进：**2 小时 → 6 小时 → 24 小时**；冷却期间并发返回的限额算同一次事故，不重复升级。上一次冷却结束 1 小时后没有再命中则视为恢复，重新从 2 小时起。计数落盘，重启不清零。
+
 查看剩余额度：
 
 `§bash
@@ -331,6 +336,26 @@ X-Trae-Degraded: Gemini-3.1-Pro-Preview -> Doubao-1.5-pro (quota)
 - 面板顶部显示国际版额度告警
 - 账号行显示 `INTL 额度已用尽`
 - 自动降级默认关闭，可在设置页显式开启
+
+---
+
+## 💲 API 等价花费（参考 OpenRouter 价）
+
+看板「用量洞察」的第一张卡片：把网关转发的 token 按 OpenRouter 公布价折算成美元，回答「这些 token 如果走 OpenRouter 大概值多少钱」。**只是参考估算，不是 Trae 账单**，也不能用于结算；官方积分消耗看同页的「官方积分消耗」。
+
+- 计价口径：输入按缓存命中 / 未命中两档、输出一档，单位 USD / 1M tokens；长上下文阶梯价按 OpenRouter 的 `min_prompt_tokens` 生效；人民币按快照里的汇率折算。
+- 价格来源（逐级回落）：`usage/pricing-overrides.json`（手填）→ `pricing/trae_pricing.json`（OpenRouter 快照）→ 内置静态表。模型名按目录真名 / 显示名 / 别名匹配，`cn:` / `intl:` 前缀与 `-solo` 后缀自动去掉；都找不到就**不计价**，不拿同族价格硬套。
+- 刷新快照：`python _refresh_pricing.py`（联网读 `openrouter.ai/api/v1/models`）。
+- 未定价的模型：卡片显示「N 个模型未定价」，鼠标悬停能看到是哪些；在覆盖表里补一行，历史用量会按新价补算。
+
+`§json
+{
+  "Doubao-Seed-2.1-Pro": {"in": 0.5, "cached": 0.5, "out": 2.5},
+  "my-private-model": [1.0, 0.1, 2.0]
+}
+`§
+
+键写目录名或显示名都行（大小写不敏感）；`in` = 缓存未命中的输入价，`cached` = 缓存命中价（缺省同 `in`），`out` = 输出价。接口 `GET /pricing`（面板会话）返回实际用过的模型里哪些有价（`table`）、哪些没有（`unpriced`）。
 
 ---
 
@@ -472,6 +497,10 @@ CN 的 SOLO/Agent 模型通过纯 HTTP 通道执行：
 必须是 `data:image/png;base64,...` 等内联图片（PNG、JPEG、WebP 或 GIF）。
 每张图的 base64 解码后最多 5 MiB，每次请求合计最多 10 MiB。
 SOLO 不接收远程图片 URL；这些请求会返回 400，而非静默丢图。
+上游只接受 `user` 消息里的图片：`tool` 回执（如 `/v1/responses` 的
+`function_call_output` 里回图的工具）、`assistant` 或 `system` 消息带的图片，
+会在原位替换为一行说明，并挪进紧随其后的一条 `user` 消息（排在整串工具回执之后），
+而不是返回 400——否则这段历史每轮都会被拒，会话无法继续。
 
 示例：
 
