@@ -496,10 +496,14 @@ test('调度状态行拼出随机签到、保活窗口、时区与上次/下次�
     checkin_ts: 1762131000, checkin_window_start: '09:00', checkin_window_end: '22:00', checkin_time: '15:30:00',
     timezone: 'KST +0900', last_run_time: '2026-12-03 09:12:30', next_run_time: '2026-12-03 21:12:30',
   };
-  const load = new Function('document', 'getJSON', 'window', 'SCHED', '_schedParse', 'renderSchedDial',
+  const filled = [];
+  const load = new Function('document', 'getJSON', 'window', '_schedFillEditor',
     source + '\nreturn loadSchedulerStatus;')(
-      document, async () => status, { VIEW_REALM: 'cn' }, { checkin: [], keepalive: [] }, () => [], () => {});
+      document, async () => status, { VIEW_REALM: 'cn' }, s => filled.push(s));
   await load();
+  // 「排程设置」编辑器跟着同一次 status 回填
+  assert.strictEqual(filled.length, 1);
+  assert.strictEqual(filled[0], status);
   assert.strictEqual(elements.get('schedTimes').textContent,
     '签到 09:00~22:00 随机（北京时间）· 今日 15:30:00 待执行 · 保活 09:00/21:00'
     + ' · 时区 KST +0900 · 上次 2026-12-03 09:12:30 · 下次 2026-12-03 21:12:30');
@@ -507,14 +511,129 @@ test('调度状态行拼出随机签到、保活窗口、时区与上次/下次�
   assert.strictEqual(elements.get('btnToggleSched').textContent, '暂停调度');
   assert.strictEqual(elements.get('schedDot').className, 'dot');
   // 国际版视图：服务端 mode_intl 说明没有每日签到
-  const loadIntl = new Function('document', 'getJSON', 'window', 'SCHED', '_schedParse', 'renderSchedDial',
+  const loadIntl = new Function('document', 'getJSON', 'window', '_schedFillEditor',
     source + '\nreturn loadSchedulerStatus;')(
       document, async () => ({ ...status, mode_intl: '国际版无每日签到', enabled: false }),
-      { VIEW_REALM: 'intl' }, { checkin: [], keepalive: [] }, () => [], () => {});
+      { VIEW_REALM: 'intl' }, () => {});
   await loadIntl();
   assert.strictEqual(elements.get('schedStatusText').textContent, '已暂停');
   assert.strictEqual(elements.get('btnToggleSched').textContent, '启用调度');
   assert.strictEqual(elements.get('schedDot').className, 'dot off');
+});
+
+test('排程设置：圆环 / cron 编辑器已移除，改为随机签到窗口编辑器', () => {
+  // Qoder 遗留的 24 小时圆环 + cron：后端从未实现那份契约，不能留死 UI
+  assert.doesNotMatch(html, /schedDialWrap|schedSummary|schCron|renderSchedDial|toggleSchedHour|switchSchedMode|_dialPath|_schedParse|jitter_secs/);
+  assert.match(html, /id="schWinStart" type="time"/);
+  assert.match(html, /id="schWinEnd" type="time"/);
+  assert.match(html, /id="schJitter" type="number"/);
+  assert.match(html, /onclick="saveSchedule\(this\)">保存排程</);
+  assert.match(html, /postJSON\("\/scheduler\/config", body\)/);
+});
+
+test('排程编辑器：从 status 回填起止窗口与抖动，编辑中不被轮询覆盖', () => {
+  const source = extract('function _schedFillEditor(s){', 'async function saveSchedule(btn){');
+  const elements = new Map();
+  const document = {
+    getElementById: id => {
+      if (!elements.has(id)) elements.set(id, {});
+      return elements.get(id);
+    },
+  };
+  const win = {};
+  const fill = new Function('document', 'window', source + '\nreturn _schedFillEditor;')(document, win);
+  fill({ checkin_window_start: '09:00', checkin_window_end: '22:00', checkin_pacing: { jitter: 75 } });
+  assert.strictEqual(elements.get('schWinStart').value, '09:00');
+  assert.strictEqual(elements.get('schWinEnd').value, '22:00');
+  assert.strictEqual(elements.get('schJitter').value, 75);
+  // 旧后端没有窗口字段：不覆盖已有值
+  fill({ checkin_pacing: {} });
+  fill(null);
+  assert.strictEqual(elements.get('schWinStart').value, '09:00');
+  assert.strictEqual(elements.get('schJitter').value, 75);
+  // 用户正在编辑：轮询回填跳过
+  win._schedDirty = true;
+  fill({ checkin_window_start: '10:00', checkin_window_end: '11:00', checkin_pacing: { jitter: 12 } });
+  assert.strictEqual(elements.get('schWinStart').value, '09:00');
+  // 收起编辑器 = 放弃未保存的编辑，下次轮询恢复回填
+  const editor = { style: { display: 'block' } };
+  elements.set('schedEditor', editor);
+  const toggle = new Function('document', 'window', source + '\nreturn toggleSchedEditor;')(document, win);
+  toggle();
+  assert.strictEqual(editor.style.display, 'none');
+  assert.strictEqual(win._schedDirty, false);
+  fill({ checkin_window_start: '10:00', checkin_window_end: '11:00', checkin_pacing: { jitter: 12 } });
+  assert.strictEqual(elements.get('schWinStart').value, '10:00');
+  assert.strictEqual(elements.get('schWinEnd').value, '11:00');
+  assert.strictEqual(elements.get('schJitter').value, 12);
+});
+
+test('保存排程：前端拦截非法输入，合法时 POST /scheduler/config 并回读', async () => {
+  // 终点取紧邻 saveSchedule 的下一行：再往后会夹进无关的顶层代码（含真正的 loadSchedulerStatus 声明，提升后遮蔽桩参数）
+  const source = extract('async function saveSchedule(btn){', 'var INSIGHT_GRANTS = [];');
+  const run = async (values, reply) => {
+    const elements = new Map(Object.entries(values).map(([id, v]) => [id, { value: v }]));
+    const btn = { disabled: false, textContent: '保存排程' };
+    const calls = { posts: [], toasts: [], reloads: 0 };
+    const win = { _schedDirty: true };
+    const save = new Function('document', 'postJSON', 'toast', 'loadSchedulerStatus', 'window',
+      source + '\nreturn saveSchedule;')(
+      { getElementById: id => elements.get(id) },
+      async (url, body) => {
+        calls.posts.push({ url, body });
+        if (reply instanceof Error) throw reply;
+        return reply;
+      },
+      (msg, kind) => calls.toasts.push({ msg, kind }),
+      async () => { calls.reloads += 1; },
+      win);
+    await save(btn);
+    return { calls, btn, win };
+  };
+  // 非法输入：前端拦截，不发请求、不动按钮
+  for (const [values, needle] of [
+    [{ schWinStart: '', schWinEnd: '22:00', schJitter: '' }, 'HH:MM'],
+    [{ schWinStart: '9am', schWinEnd: '22:00', schJitter: '' }, 'HH:MM'],
+    [{ schWinStart: '22:00', schWinEnd: '09:00', schJitter: '' }, '不能早于起点'],
+    [{ schWinStart: '09:00', schWinEnd: '22:00', schJitter: '-1' }, '非负秒数'],
+    [{ schWinStart: '09:00', schWinEnd: '22:00', schJitter: 'abc' }, '非负秒数'],
+  ]) {
+    const { calls, btn } = await run(values, {});
+    assert.deepStrictEqual(calls.posts, [], JSON.stringify(values));
+    assert.strictEqual(calls.toasts.length, 1, JSON.stringify(values));
+    assert.ok(calls.toasts[0].msg.includes(needle), calls.toasts[0].msg);
+    assert.strictEqual(calls.toasts[0].kind, 'warn');
+    assert.strictEqual(btn.disabled, false);
+    assert.strictEqual(btn.textContent, '保存排程');
+  }
+  // 合法：抖动转数字；留空则不带该 key（服务端 = 不改）
+  const status = { checkin_window_start: '09:30', checkin_window_end: '22:00', checkin_pacing: { jitter: 12 } };
+  let r = await run({ schWinStart: '09:30', schWinEnd: '22:00', schJitter: '12' }, status);
+  assert.deepStrictEqual(r.calls.posts, [{
+    url: '/scheduler/config',
+    body: { checkin_window_start: '09:30', checkin_window_end: '22:00', checkin_jitter: 12 },
+  }]);
+  assert.deepStrictEqual(r.calls.toasts, [{
+    msg: '排程已保存：签到 09:30~22:00 随机（北京时间）· 账号间隔抖动 12s', kind: 'ok',
+  }]);
+  assert.strictEqual(r.calls.reloads, 1);
+  assert.strictEqual(r.win._schedDirty, false);
+  assert.strictEqual(r.btn.disabled, false);
+  assert.strictEqual(r.btn.textContent, '保存排程');
+  r = await run({ schWinStart: '10:00', schWinEnd: '10:00', schJitter: '' },
+    { ...status, checkin_window_start: '10:00', checkin_window_end: '10:00', checkin_pacing: { jitter: 75 } });
+  assert.deepStrictEqual(r.calls.posts[0].body, { checkin_window_start: '10:00', checkin_window_end: '10:00' });
+  assert.ok(r.calls.toasts[0].msg.endsWith('账号间隔抖动 75s'), r.calls.toasts[0].msg);
+  // 服务端 400：错误消息透出到 toast，按钮恢复，不回读
+  r = await run({ schWinStart: '09:00', schWinEnd: '22:00', schJitter: '' },
+    new Error('checkin_window_end 不能早于 checkin_window_start（不支持跨午夜）'));
+  assert.deepStrictEqual(r.calls.toasts, [{
+    msg: '保存失败: checkin_window_end 不能早于 checkin_window_start（不支持跨午夜）', kind: 'bad',
+  }]);
+  assert.strictEqual(r.calls.reloads, 0);
+  assert.strictEqual(r.win._schedDirty, true);
+  assert.strictEqual(r.btn.disabled, false);
+  assert.strictEqual(r.btn.textContent, '保存排程');
 });
 
 console.log('');

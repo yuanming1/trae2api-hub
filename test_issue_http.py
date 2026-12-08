@@ -925,6 +925,103 @@ def main():
         check("关闭仍签到重启保留，且不清空今日徽标", code == 200
               and not pool.get(key).checkin_when_disabled and pool.get(key).public()["checkedInToday"])
 
+        section("[10] 调度配置：POST /scheduler/config 鉴权 / 校验 / 生效 / 持久化")
+        import trae_scheduler as TS
+        cfg_path = "/scheduler/config"
+        sched_dir = os.path.join(use_dir, "sched")
+        saved_scheduler = P.SCHEDULER
+        P.SCHEDULER = None
+        try:
+            state_path = os.path.join(sched_dir, "scheduler.json")
+
+            def _sched_bytes():
+                try:
+                    with open(state_path, "rb") as fh:
+                        return fh.read()
+                except OSError:
+                    return b""
+
+            def _text(doc):
+                return json.dumps(doc, ensure_ascii=False)
+
+            # 调度器未初始化：503（看板 postJSON 遇非 2xx 会抛 error.message）
+            code, doc, _ = http.request("POST", cfg_path,
+                                        {"checkin_window_start": "10:00"}, token=token)
+            check("SCHEDULER 未初始化 POST /scheduler/config -> 503", code == 503, (code, doc))
+
+            scheduler = TS.Scheduler(pool, state_dir=sched_dir)   # 不 start()：无后台线程
+            P.SCHEDULER = scheduler
+            scheduler._save_state()
+            snap = _sched_bytes()
+            # 面板密码：无 token 401 且不落盘
+            code, _doc, _ = http.request("POST", cfg_path,
+                                         {"checkin_window_start": "10:00"},
+                                         retry_abort=True)
+            check("无面板 POST /scheduler/config -> 401", code == 401, code)
+            check("未授权 POST 不写 scheduler.json", _sched_bytes() == snap)
+
+            def _post(body):
+                return http.request("POST", cfg_path, body, token=token)[:2]
+
+            # 校验：先全量校验再落盘，非法值 400 且状态不变
+            code, doc = _post({"checkin_window_start": "9am"})
+            check("非法 HH:MM -> 400 且提示 HH:MM",
+                  code == 400 and "HH:MM" in _text(doc), (code, doc))
+            code, doc = _post({"checkin_window_start": "10:00", "checkin_window_end": "09:00"})
+            check("止点早于起点 -> 400",
+                  code == 400 and "不能早于" in _text(doc), (code, doc))
+            code, doc = _post({"jitter_secs": 8})
+            check("旧看板字段 jitter_secs -> 400 unknown key",
+                  code == 400 and "unknown scheduler config key: jitter_secs" in _text(doc),
+                  (code, doc))
+            code, doc = _post({"checkin_jitter": -1})
+            check("负数抖动 -> 400", code == 400, (code, doc))
+            code, doc = _post({"schedule_jitter_seconds": 99999})
+            check("超上限抖动 -> 400", code == 400, (code, doc))
+            check("校验失败全程不写 scheduler.json", _sched_bytes() == snap)
+            check("校验失败窗口仍是默认",
+                  scheduler.checkin_window == (9 * 3600.0, 22 * 3600.0),
+                  scheduler.checkin_window)
+
+            # 合法：生效 + 响应即 status + GET 回读 + 落盘
+            code, doc = _post({"checkin_window_start": "10:30", "checkin_window_end": "11:30",
+                               "checkin_jitter": 12})
+            check("合法配置 -> 200", code == 200, (code, doc))
+            check("响应是 status：窗口 10:30~11:30",
+                  isinstance(doc, dict) and doc.get("checkin_window_start") == "10:30"
+                  and doc.get("checkin_window_end") == "11:30", doc)
+            check("响应 checkin_pacing.jitter == 12",
+                  isinstance(doc, dict) and (doc.get("checkin_pacing") or {}).get("jitter") == 12.0,
+                  doc)
+            code, doc, _ = http.request("GET", "/scheduler", token=token)
+            check("GET /scheduler 回读新窗口与抖动",
+                  code == 200 and doc.get("checkin_window_start") == "10:30"
+                  and doc.get("checkin_window_end") == "11:30"
+                  and (doc.get("checkin_pacing") or {}).get("jitter") == 12.0, doc)
+            with open(state_path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            check("scheduler.json 落盘新窗口",
+                  state.get("checkin_window") == {"start": 10.5 * 3600, "end": 11.5 * 3600},
+                  state.get("checkin_window"))
+            check("scheduler.json 落盘新抖动",
+                  (state.get("checkin_pacing") or {}).get("jitter") == 12.0,
+                  state.get("checkin_pacing"))
+
+            # 只改一端：另一端沿用；起止相同 = 固定时刻；空 payload 不改
+            code, doc = _post({"checkin_window_start": "10:00"})
+            check("只改起点：止点沿用 11:30",
+                  code == 200 and doc.get("checkin_window_start") == "10:00"
+                  and doc.get("checkin_window_end") == "11:30", doc)
+            code, doc = _post({"checkin_window_start": "12:00", "checkin_window_end": "12:00"})
+            check("起止相同 -> 200 固定时刻 12:00:00",
+                  code == 200 and doc.get("checkin_time") == "12:00:00", (code, doc))
+            code, doc = _post({})
+            check("空 payload -> 200 且窗口不变",
+                  code == 200 and doc.get("checkin_window_start") == "12:00"
+                  and doc.get("checkin_window_end") == "12:00", doc)
+        finally:
+            P.SCHEDULER = saved_scheduler
+
         check("测试全程没有触发上游网络调用", sentinel["calls"] == 0,
               sentinel["calls"])
     finally:

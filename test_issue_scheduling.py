@@ -1079,5 +1079,93 @@ class RandomCheckinScheduleTests(Issue6TestBase):
         self.assertIn("checkin_window", state)
 
 
+class ConfigurePayloadTests(Issue6TestBase):
+    """POST /scheduler/config 的校验层：先全量校验再 configure，非法值不改任何状态。"""
+
+    def setUp(self):
+        super(ConfigurePayloadTests, self).setUp()
+        self.scheduler, _, _ = self.make_scheduler(
+            clock=FakeClock(beijing_epoch(2026, 11, 11, 9)), ratio=0.5,
+            checkin_window=(9 * 3600, 22 * 3600))
+        self.scheduler._save_state()
+        self.state_path = os.path.join(self.tmp, "scheduler.json")
+
+    def _state(self):
+        with open(self.state_path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_valid_payload_applies_and_persists(self):
+        status, err = self.scheduler.configure_from_payload({
+            "checkin_window_start": "10:30", "checkin_window_end": "11:30",
+            "checkin_jitter": 12, "schedule_jitter_seconds": "600"})
+        self.assertIsNone(err)
+        self.assertEqual(self.scheduler.checkin_window, (10.5 * 3600, 11.5 * 3600))
+        self.assertEqual(status["checkin_window_start"], "10:30")
+        self.assertEqual(status["checkin_window_end"], "11:30")
+        self.assertEqual(status["checkin_pacing"]["jitter"], 12.0)
+        self.assertEqual(status["schedule_jitter_seconds"], 600.0)   # 数字字符串也收
+        state = self._state()
+        self.assertEqual(state["checkin_window"],
+                         {"start": 10.5 * 3600, "end": 11.5 * 3600})
+        self.assertEqual(state["checkin_pacing"]["jitter"], 12.0)
+
+    def test_partial_window_keeps_other_end_and_fixed_time(self):
+        status, err = self.scheduler.configure_from_payload({"checkin_window_end": "12:00"})
+        self.assertIsNone(err)
+        self.assertEqual(self.scheduler.checkin_window, (9 * 3600, 12 * 3600))
+        self.assertEqual(status["checkin_window_start"], "09:00")
+        status, err = self.scheduler.configure_from_payload({
+            "checkin_window_start": "12:00", "checkin_window_end": "12:00"})
+        self.assertIsNone(err)
+        self.assertEqual(self.scheduler.checkin_window, (12 * 3600, 12 * 3600))
+        self.assertEqual(status["checkin_time"], "12:00:00")   # 固定时刻：今日未跑则立即重抽
+
+    def test_invalid_values_return_error_and_change_nothing(self):
+        before_window = self.scheduler.checkin_window
+        before_pacing = dict(self.scheduler.checkin_pacing)
+        with open(self.state_path, "rb") as fh:
+            before_bytes = fh.read()
+        cases = [
+            ("bad-format", {"checkin_window_start": "9am"}, "HH:MM"),
+            ("empty-string", {"checkin_window_end": ""}, "HH:MM"),
+            ("seconds-int", {"checkin_window_start": 32400}, "HH:MM"),
+            ("cross-midnight", {"checkin_window_start": "10:00",
+                                "checkin_window_end": "09:00"}, "不能早于"),
+            ("cross-midnight-partial", {"checkin_window_start": "23:00"}, "不能早于"),
+            ("unknown-key", {"jitter_secs": 8}, "unknown scheduler config key: jitter_secs"),
+            ("negative", {"checkin_jitter": -1}, "checkin_jitter 应为 0~"),
+            ("too-large", {"schedule_jitter_seconds": 99999}, "schedule_jitter_seconds 应为 0~3600"),
+            ("bool", {"checkin_jitter": True}, "checkin_jitter 应为 0~"),
+            ("list", {"checkin_interval": [1, 2]}, "checkin_interval 应为 0~"),
+            ("nan", {"checkin_jitter": "nan"}, "checkin_jitter 应为 0~"),
+        ]
+        for label, payload, needle in cases:
+            status, err = self.scheduler.configure_from_payload(payload)
+            self.assertIsNone(status, label)
+            self.assertIn(needle, err, label)
+        status, err = self.scheduler.configure_from_payload(["x"])
+        self.assertIsNone(status)
+        self.assertIn("object", err)
+        self.assertEqual(self.scheduler.checkin_window, before_window)
+        self.assertEqual(self.scheduler.checkin_pacing, before_pacing)
+        with open(self.state_path, "rb") as fh:
+            self.assertEqual(fh.read(), before_bytes)
+
+    def test_empty_payload_is_noop_without_touching_rng(self):
+        calls = self.scheduler._rng.calls
+        status, err = self.scheduler.configure_from_payload({})
+        self.assertIsNone(err)
+        self.assertEqual(status["checkin_window_start"], "09:00")
+        status, err = self.scheduler.configure_from_payload({
+            "checkin_window_start": None, "checkin_jitter": None})
+        self.assertIsNone(err)
+        # 没有任何改动：不借 configure() 重掷维护窗口抖动
+        self.assertEqual(self.scheduler._rng.calls, calls)
+        # 对照：真改一次（固定时刻不碰随机源）只掷维护窗口抖动那一次
+        self.scheduler.configure_from_payload({
+            "checkin_window_start": "10:00", "checkin_window_end": "10:00"})
+        self.assertEqual(self.scheduler._rng.calls, calls + 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

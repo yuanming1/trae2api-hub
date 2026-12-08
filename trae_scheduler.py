@@ -25,6 +25,7 @@
   GET  /scheduler          -> status()
   POST /scheduler/trigger  -> trigger_now()
   POST /scheduler/toggle   -> 直接翻 enabled 后调用 log()（log 会落盘）
+  POST /scheduler/config   -> configure_from_payload()（先校验再 configure，非法值 400）
 """
 import calendar
 import json
@@ -63,6 +64,10 @@ DEFAULT_CHECKIN_WINDOW = (9 * 3600, 22 * 3600)
 ENV_CHECKIN_WINDOW_START = "TRAE_CHECKIN_WINDOW_START"
 ENV_CHECKIN_WINDOW_END = "TRAE_CHECKIN_WINDOW_END"
 MAX_CLOCK_SECONDS = 24 * 3600
+# POST /scheduler/config 接受的键（值 None = 不改）
+CONFIG_PAYLOAD_KEYS = ("checkin_window_start", "checkin_window_end",
+                       "checkin_jitter", "checkin_interval",
+                       "schedule_jitter_seconds")
 
 
 def _parse_clock(value):
@@ -136,6 +141,19 @@ def _coerce_jitter_seconds(value):
     except (TypeError, ValueError):
         return float(DEFAULT_SCHEDULE_JITTER_SECONDS)
     return max(0.0, min(float(MAX_SCHEDULE_JITTER_SECONDS), seconds))
+
+
+def _payload_seconds(value, limit):
+    """看板/HTTP 传入的秒数 -> float；bool、非数字、负数、NaN、超上限返回 None（调用方回 400）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        seconds = float(str(value).strip())
+    except ValueError:
+        return None
+    if seconds != seconds or seconds < 0 or seconds > float(limit):
+        return None
+    return seconds
 
 
 def _env_is_set(name):
@@ -691,6 +709,51 @@ class Scheduler(object):
                     pacing["jitter"], _format_clock(self.checkin_window[0])[:5],
                     _format_clock(self.checkin_window[1])[:5], self.checkin_time))
         return self.status()
+
+    def configure_from_payload(self, payload):
+        """看板 / HTTP 层入口：先全量校验 payload，再交给 configure()。
+
+        configure() 对非法值静默回退（环境变量场景要的宽容），HTTP 层需要
+        400 + 可读消息，所以这里先校验；有任何一项不合法就什么都不改。
+        返回 (status, None) 或 (None, 错误消息)。
+        """
+        if not isinstance(payload, dict):
+            return None, "payload must be an object"
+        unknown = sorted(str(key) for key in payload
+                         if key not in CONFIG_PAYLOAD_KEYS)
+        if unknown:
+            return None, "unknown scheduler config key: %s" % ", ".join(unknown)
+        kwargs = {}
+        for key in ("checkin_window_start", "checkin_window_end"):
+            value = payload.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if _parse_clock(text) is None:
+                return None, "%s 应为 HH:MM（北京时间），如 09:00" % key
+            kwargs[key] = text
+        # 只改一端时另一端沿用当前值：拼出有效窗口后再检查止点不早于起点
+        start = (_parse_clock(kwargs["checkin_window_start"])
+                 if "checkin_window_start" in kwargs else self.checkin_window[0])
+        end = (_parse_clock(kwargs["checkin_window_end"])
+               if "checkin_window_end" in kwargs else self.checkin_window[1])
+        if end < start:
+            return None, ("checkin_window_end 不能早于 checkin_window_start"
+                          "（不支持跨午夜）")
+        for key, limit in (("checkin_jitter", trae_tasks.MAX_PACING_SECONDS),
+                           ("checkin_interval", trae_tasks.MAX_PACING_SECONDS),
+                           ("schedule_jitter_seconds", MAX_SCHEDULE_JITTER_SECONDS)):
+            value = payload.get(key)
+            if value is None:
+                continue
+            seconds = _payload_seconds(value, limit)
+            if seconds is None:
+                return None, "%s 应为 0~%d 的秒数" % (key, int(limit))
+            kwargs[key] = seconds
+        if not kwargs:
+            # 没有任何改动：直接回状态，别借 configure() 重掷维护窗口抖动
+            return self.status(), None
+        return self.configure(**kwargs), None
 
     # -- 执行 ---------------------------------------------------------------
     def trigger_now(self):

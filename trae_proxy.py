@@ -11562,6 +11562,14 @@ class Handler(BaseHTTPRequestHandler):
                               % ("启用" if SCHEDULER.enabled else "暂停"))
                 return self._json(200, SCHEDULER.status())
             return self._json(200, {"ok": False, "msg": "调度器未初始化"})
+        if path == "/scheduler/config":
+            # 看板「排程设置」：先校验再 configure，非法值 400（configure 本身只会静默回退）
+            if not SCHEDULER:
+                return self._error(503, "调度器未初始化", "server_error")
+            status, err = SCHEDULER.configure_from_payload(payload)
+            if err:
+                return self._error(400, err, "invalid_request_error")
+            return self._json(200, status)
         if path == "/logs/clear":
             clear_logs()
             return self._json(200, {"ok": True})
