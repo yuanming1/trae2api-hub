@@ -368,7 +368,8 @@ a:hover{text-decoration:underline}
 .insight-table{width:100%;border-collapse:collapse;font-size:12px}
 .insight-table thead th{position:sticky;top:0;background:var(--panel);color:var(--dim);
   font-weight:500;font-size:11px;text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
-.insight-table tbody td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+.insight-table tbody td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:middle;
+  text-align:left}
 .insight-table tbody tr{transition:background .16s ease,transform .16s ease}
 .insight-table tbody tr:hover{background:var(--panel2);transform:translateX(2px)}
 .insight-table tbody tr:last-child td{border-bottom:none}
@@ -382,6 +383,12 @@ a:hover{text-decoration:underline}
 .credit-table tbody tr:hover{transform:none}
 .insight-detail{color:var(--dim);font-size:11px;max-width:420px;overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap}
+.insight-table .act-time{white-space:nowrap;color:var(--dim);font-size:11px;
+  font-variant-numeric:tabular-nums}
+.insight-table td.act-amount{text-align:right;font-weight:600;color:var(--accent2);
+  font-variant-numeric:tabular-nums}
+/* 签到/领取流水：与其他表一致保持通栏，说明列文字左对齐贴表头 */
+#activityWrap .insight-table tbody tr:hover{transform:none}
 @keyframes insightRowIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .insight-table tbody tr{animation:insightRowIn .34s ease both;
   animation-delay:calc(var(--i,0) * 18ms)}
@@ -7102,17 +7109,18 @@ function renderActivity(rows, summary){
     return;
   }
   const kindName = k => k === "checkin" ? "签到" : (k === "claim" ? "领取" : (k || "动作"));
-  box.innerHTML = '<table class="insight-table"><thead><tr><th style="width:150px">时间</th>'
-    + '<th style="width:80px">动作</th><th style="width:120px">账号</th>'
-    + '<th style="width:76px">结果</th><th style="text-align:right;width:80px">积分</th>'
+  box.innerHTML = '<table class="insight-table"><thead><tr><th style="width:110px">时间</th>'
+    + '<th style="width:70px">动作</th><th style="width:120px">账号</th>'
+    + '<th style="width:76px">结果</th><th style="text-align:right;width:70px">积分</th>'
     + '<th>说明</th></tr></thead><tbody>'
     + rows.slice(0, 100).map((r, i) => {
         const ts = r.ts ? new Date(r.ts * 1000).toLocaleString() : "—";
-        return '<tr' + _stagger(i) + '><td class="mono" style="font-size:11px">' + esc(ts) + '</td>'
+        const short = ts === "—" ? ts : ts.replace(/^20\d\d\//, "");
+        return '<tr' + _stagger(i) + '><td class="mono act-time">' + esc(short) + '</td>'
           + '<td>' + esc(kindName(r.kind)) + '</td>'
           + '<td>' + esc(r.nickname || r.uid || "") + '</td>'
           + '<td>' + (r.ok ? '<span class="badge ok">成功</span>' : '<span class="badge bad">失败</span>') + '</td>'
-          + '<td style="text-align:right">' + fmt(r.amount) + '</td>'
+          + '<td class="act-amount">' + fmt(r.amount) + '</td>'
           + '<td class="insight-detail">' + esc(r.detail || "") + '</td></tr>';
       }).join("")
     + '</tbody></table>';

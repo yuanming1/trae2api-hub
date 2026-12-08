@@ -38,6 +38,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import trae_accounts
+import trae_client
 import trae_fingerprint
 import trae_tasks
 
@@ -657,6 +658,47 @@ class CheckinTaskTests(CheckinCenterBase):
         rows = trae_activity.recent(self.tmp, limit=None)
         self.assertEqual(trae_activity.summarize(rows),
                          {"ok": 1, "failed": 1, "earned_credits": 100})
+
+
+class ClaimCheckinEarnedTests(unittest.TestCase):
+    """claim_checkin 的到账口径（2026-12-03 修）：status 的 credits 是「今日签到
+    可得积分」，签到前后是同一个数，不是余额 —— 拿 after-before 求差额永远 0，
+    看板流水的「积分」列因此 37 条全是 0。官方客户端也是签到前缓存 credits、
+    签到后原样当奖励额喂给签到抽奖。"""
+
+    def _claim(self, before, after):
+        calls = []
+
+        def status(*args, **kwargs):
+            calls.append(1)
+            return dict(before if len(calls) == 1 else after)
+
+        with mock.patch.object(trae_client, "checkin_status", side_effect=status), \
+             mock.patch.object(trae_client, "request_json",
+                               return_value={"code": 0, "message": "success"}), \
+             mock.patch("time.sleep"):
+            return trae_client.claim_checkin({"uid": "acct-1", "realm": "cn"}, realm="cn")
+
+    def test_reward_credits_count_as_earned(self):
+        res = self._claim({"checked_in": False, "credits": 100, "enable": True},
+                          {"checked_in": True, "credits": 100, "extra_credits": 100,
+                           "code": 0})
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["already"])
+        self.assertEqual(res["credits"], 100)
+        self.assertEqual(res["earned_credit"], 100)      # 不再是 after - before = 0
+        self.assertEqual(res["message"], "签到成功（积分 100）")
+
+    def test_not_effective_earns_nothing(self):
+        res = self._claim({"checked_in": False, "credits": 100},
+                          {"checked_in": False, "credits": 100})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["earned_credit"], 0)
+
+    def test_already_checked_in_earns_nothing(self):
+        res = self._claim({"checked_in": True, "credits": 100}, {})
+        self.assertTrue(res["already"])
+        self.assertEqual(res["earned_credit"], 0)
 
 
 class VmDetectTests(unittest.TestCase):

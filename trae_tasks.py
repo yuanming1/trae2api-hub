@@ -1925,7 +1925,8 @@ def task_daily_checkin(pool=None, accounts=None, trigger="manual",
     """每日签到（仅 CN 真实可用）。
 
     调用 trae_client.claim_checkin：先查 status，已签到则幂等返回；未签到才
-    POST claim，再查一次 status 用 credits 差额计算真实到账。INTL 没有该接口，
+    POST claim，再查一次 status 确认 checked_in 翻转，到账按 status 的 credits
+    （今日签到可得积分，不是余额）记。INTL 没有该接口，
     如实记「跳过」而不是伪造成功。
 
     issue #6：账号之间按 pacing 错峰（默认 45s + 0~75s 抖动）；只对真正发起

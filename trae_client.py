@@ -1550,7 +1550,7 @@ def claim_checkin(account, realm=None, timeout=30):
     幂等：已签到直接返回 already=True，不重复领取；领取后轮询状态直到
     checked_in 翻转（上游结算有秒级延迟，立即读会被误判成「未生效」——
     2026-11-23 早间两次巡检因此失败）；轮询后仍未生效再用备选设备身份
-    重试一次。用 credits 差额计算真实到账，绝不把「接口 200」当「已到账」。
+    重试一次。到账口径见下方 earned 注释；绝不把「接口 200」当「已到账」。
     """
     account = _as_mapping(account)
     realm = normalize_realm(realm or realm_of(account))
@@ -1590,9 +1590,13 @@ def claim_checkin(account, realm=None, timeout=30):
         after = _settled_status()
     before_credits = int(before.get("credits") or 0)
     after_credits = int(after.get("credits") or 0)
-    earned = max(0, after_credits - before_credits)
     checked = after.get("checked_in")
     ok = checked is True and (not isinstance(raw, dict) or raw.get("code") in (0, None))
+    # 到账口径：status 的 credits 是「今日签到可得积分」，签到前后是同一个数
+    # （实测 2026-12-03：6 个号全是 100，流水 37 条到账全是 0）。官方客户端
+    # main.js 也是签到前缓存 credits、签到后原样喂给签到抽奖当奖励额 —— 它不是
+    # 余额，拿 after-before 求差额永远是 0。签到生效就把这个数记成到账。
+    earned = (after_credits or before_credits) if ok else 0
     return {"ok": ok, "checked_in": checked if isinstance(checked, bool) else None,
             "observed_at": observed_at,
             "already": False, "credits": after_credits,
