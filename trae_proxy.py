@@ -641,6 +641,11 @@ try:
     trae_probe.set_health_path(os.path.join(USAGE_DIR, "model_health.json"))
 except Exception:
     pass
+try:
+    # 参考花费的覆盖表在 usage/ 下，与 usage.jsonl 同目录（部署可整体改 USAGE_DIR）。
+    trae_pricing.configure(usage_dir=USAGE_DIR)
+except Exception:
+    pass
 STATIC_ASSETS = {
     "/dashboard-v3.css": ("dashboard-v3.css", "text/css; charset=utf-8"),
     "/dashboard-charts.js": ("dashboard-charts.js", "application/javascript; charset=utf-8"),
@@ -705,6 +710,32 @@ def _empty_stats():
 
 
 _usage = _empty_stats()
+
+# 参考花费：读侧统一走 _row_cost，不直接把落盘值累加（见函数说明）。
+COST_FIELDS = ("cost_usd", "cost_cny")
+_pricing_warned = []
+
+
+def _warn_pricing_once(exc):
+    """计价异常只影响参考花费，不影响记账；但要留痕且只留一次。"""
+    if _pricing_warned:
+        return
+    _pricing_warned.append(True)
+    log("usage cost estimate failed (rows are written unpriced): %s: %s"
+        % (type(exc).__name__, exc), level="WARN", tag="pricing")
+
+
+def _row_cost(row):
+    """usage 行的参考花费 (usd, cny, priced)；/usage、/usage/daily 与用量分析共用。
+
+    已计价的行取落盘值；旧行 / 当时未计价的行按当前价表现算
+    （trae_pricing.row_cost）——否则功能上线前的历史永远记 $0。
+    """
+    try:
+        return trae_pricing.row_cost(row)
+    except Exception as exc:
+        _warn_pricing_once(exc)
+        return (0.0, 0.0, False)
 
 
 # ---------------------------------------------------------------------------
@@ -980,10 +1011,14 @@ def record_usage(model, usage, stream=None, elapsed_ms=None, ttft_ms=None,
         row["price_or_id"] = _cost.get("or_id") or ""
         if _cost.get("band") is not None:
             row["price_band"] = _cost.get("band")
-    except Exception:
+    except Exception as exc:
+        # 计价失败只影响参考花费，不影响记账；但必须留痕——这里曾静默吞掉
+        # AttributeError（compute_row 不存在），每一行都落成 priced=False / 0，
+        # 而 /pricing 又不报 unpriced，面板就一直显示「全部模型已定价 · $0.0000」。
         fields["cost_usd"] = 0.0
         fields["cost_cny"] = 0.0
         row["priced"] = False
+        _warn_pricing_once(exc)
     row.update(fields)
     # 三态标注：上游真实 usage / 缺失 / 强制缺失；cached_reported 决定统计层
     # 是否把本行计入缓存命中率与「全价请求」判定（见 trae_stats）。
@@ -1392,6 +1427,20 @@ def usage_snapshot(realm=None, ttl=10):
     return data
 
 
+def _usage_models_seen(realm=None):
+    """/pricing 用：日志里出现过的模型名（by_model 的键）。
+
+    不另扫日志——复用 /usage 快照缓存，**过期条目也用**：模型集合只增不删，
+    晚一个轮询周期无关紧要；面板同时请求 /usage 与 /pricing，在这里再算一遍
+    等于每次缓存失效都把日志扫两遍。
+    """
+    r = realm or CURRENT_REALM
+    with _snap_lock:
+        hit = _snap_cache.get(r)
+    data = hit[1] if hit else usage_snapshot(realm=r)
+    return list((data or {}).get("by_model") or {})
+
+
 def _usage_snapshot_uncached(realm=None):
     r = realm or CURRENT_REALM
     rep = POOL.representative(realm=r) if POOL else current_account()
@@ -1414,16 +1463,21 @@ def _usage_snapshot_uncached(realm=None):
                 else:
                     snap["requests"] += 1
                     for k in USAGE_FIELDS:
-                        if k in row:
+                        if k in row and k not in COST_FIELDS:
                             snap[k] += (row[k] or 0)
+                    usd, cny = _row_cost(row)[:2]
+                    snap["cost_usd"] += usd
+                    snap["cost_cny"] += cny
                     m = row.get("model") or "unknown"
                     per = snap["by_model"].setdefault(
                         m, {"requests": 0, "accounts": {},
                             **{k: 0 for k in USAGE_FIELDS}})
                     per["requests"] += 1
                     for k in USAGE_FIELDS:
-                        if k in row:
+                        if k in row and k not in COST_FIELDS:
                             per[k] += (row[k] or 0)
+                    per["cost_usd"] += usd
+                    per["cost_cny"] += cny
                     acct_id = row.get("account")
                     if acct_id:
                         per.setdefault("accounts", {})
@@ -2553,8 +2607,9 @@ def _usage_daily_uncached(days, group, realm, since):
             item[field] += (row.get(field) or 0)
         credit = row.get("credit") or 0
         item["credit"] += credit
-        item["cost_usd"] += (row.get("cost_usd") or 0.0)
-        item["cost_cny"] += (row.get("cost_cny") or 0.0)
+        usd, cny = _row_cost(row)[:2]
+        item["cost_usd"] += usd
+        item["cost_cny"] += cny
         gid = _daily_group_id(row, group)
         item["groups"][gid] = item["groups"].get(gid, 0) + tokens
         agg = groups.get(gid)
@@ -2569,8 +2624,8 @@ def _usage_daily_uncached(days, group, realm, since):
         agg["credit"] += credit
         totals["total_tokens"] += tokens
         totals["credit"] += credit
-        totals["cost_usd"] += (row.get("cost_usd") or 0.0)
-        totals["cost_cny"] += (row.get("cost_cny") or 0.0)
+        totals["cost_usd"] += usd
+        totals["cost_cny"] += cny
         if is_err:
             totals["errors"] += 1
         else:
@@ -2671,6 +2726,7 @@ def compute_usage_analytics(range=None, since=None, until=None):
                     in_window = _row_in_window(r, lo, hi)
                     acct_uid = r.get("account") or "(unattributed)"
                     m_id = r.get("model") or "(unknown)"
+                    costs = _row_cost(r)    # 每行只算一次，下面各个桶共用
 
                     def feed(stat_obj, is_error):
                         if is_error:
@@ -2691,9 +2747,10 @@ def compute_usage_analytics(range=None, since=None, until=None):
                             if r.get("elapsed_ms"):
                                 stat_obj["elapsed_sum"] += r["elapsed_ms"]
                                 stat_obj["elapsed_n"] += 1
-                            stat_obj["cost_usd"] += (r.get("cost_usd") or 0.0)
-                            stat_obj["cost_cny"] += (r.get("cost_cny") or 0.0)
-                            if r.get("priced"):
+                            usd, cny, priced = costs
+                            stat_obj["cost_usd"] += usd
+                            stat_obj["cost_cny"] += cny
+                            if priced:
                                 stat_obj["priced_rows"] += 1
 
                     feed(all_summary, is_err)
@@ -10570,7 +10627,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, trae_stats.cached_usage_report("stats",
                 range=req_range, since=req_since, until=req_until))
         if path == "/pricing":
-            return self._json(200, {"prices": trae_pricing.DEFAULT_PRICES, "overrides": {}})
+            # 面板「API 等价花费」卡片读 table（有价的模型）与 unpriced（用过但
+            # 没价的模型）。「用过哪些模型」复用 /usage 快照缓存，不另扫日志。
+            req_realm = query.get("realm", [None])[0] \
+                or self.headers.get("X-Realm") or CURRENT_REALM
+            return self._json(200,
+                              trae_pricing.table(models=_usage_models_seen(req_realm)))
         if path == "/usage/remaining":
             return self._json(200, usage_remaining())
         if path == "/accounts/activity":

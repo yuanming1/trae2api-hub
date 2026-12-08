@@ -1,88 +1,82 @@
 {
  "meta": {
-  "generated_at": "2026-10-19T03:23:54",
+  "generated_at": "2026-12-06T19:24:00",
   "base_currency": "USD",
   "usd_cny": 7.1,
   "source": "https://openrouter.ai/api/v1/models",
   "note": "参考价，不是 Trae 官方账单；exact=false 为同系列近似"
  },
  "models": {
-  "gemini-2.5-pro-latest": {
-   "display": "Gemini-2.5-Pro",
+  "Dola-Seed-2.0-Code": {
+   "display": "Seed-2.1-Turbo",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "google/gemini-2.5-pro",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.125,
-    "input_cache_miss": 1.25,
-    "output": 10.0
-   },
-   "bands": [
-    {
-     "min_prompt_tokens": 200000,
-     "flat": {
-      "input_cache_hit": 0.25,
-      "input_cache_miss": 2.5,
-      "output": 15.0
-     }
-    }
-   ]
-  },
-  "aws_claude_4.7_opus": {
-   "display": "Claude-Opus-4.7",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "anthropic/claude-opus-4.7",
-   "exact": true,
+   "or_id": "bytedance-seed/seed-2-1-turbo",
+   "exact": false,
    "flat": {
     "input_cache_hit": 0.5,
-    "input_cache_miss": 5.0,
-    "output": 25.0
-   }
-  },
-  "aws_claude_4.6_sonnet": {
-   "display": "Claude-Sonnet-4.6",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "anthropic/claude-sonnet-4.6",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.3,
-    "input_cache_miss": 3.0,
-    "output": 15.0
-   }
-  },
-  "gemini_2.5_flash_premium": {
-   "display": "Gemini-2.5-Flash",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "google/gemini-2.5-flash",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.03,
-    "input_cache_miss": 0.3,
+    "input_cache_miss": 0.5,
     "output": 2.5
+   },
+   "note": "按官方模型名匹配"
+  },
+  "deepseek-v4-flash-0731": {
+   "display": "DeepSeek-V4-Flash",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "deepseek/deepseek-v4-flash-0731",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.015,
+    "input_cache_miss": 0.06,
+    "output": 0.18
+   },
+   "note": "按官方模型名匹配"
+  },
+  "deepseek-v4-pro-0813": {
+   "display": "DeepSeek-V4-Pro",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "deepseek/deepseek-v4-pro-0813",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.13,
+    "input_cache_miss": 0.1307,
+    "output": 4.4
+   },
+   "note": "按官方模型名匹配"
+  },
+  "deepseek-v4.1-flash": {
+   "display": "DeepSeek-V4.1-Flash",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "deepseek/deepseek-v4.1-flash",
+   "exact": true,
+   "flat": {
+    "input_cache_hit": 0.018,
+    "input_cache_miss": 0.0503,
+    "output": 0.48
    }
   },
-  "gemini_3_flash": {
+  "gemini-3-flash-solo": {
    "display": "Gemini-3-Flash-Preview",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
    "or_id": "google/gemini-3-flash-preview",
-   "exact": true,
+   "exact": false,
    "flat": {
     "input_cache_hit": 0.05,
     "input_cache_miss": 0.5,
     "output": 3.0
-   }
+   },
+   "note": "按官方模型名匹配"
   },
-  "gemini_3.1_pro": {
+  "gemini-3.1-pro": {
    "display": "Gemini-3.1-Pro-Preview",
    "source": "openrouter",
    "currency": "USD",
@@ -104,6 +98,57 @@
      }
     }
    ]
+  },
+  "glm-5.2": {
+   "display": "GLM-5.2",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "z-ai/glm-5.2",
+   "exact": true,
+   "flat": {
+    "input_cache_hit": 0.006,
+    "input_cache_miss": 0.007,
+    "output": 5.8
+   }
+  },
+  "gpt-5.2": {
+   "display": "GPT-5.2",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-5.2",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.175,
+    "input_cache_miss": 1.75,
+    "output": 14.0
+   },
+   "note": "按官方模型名匹配"
+  },
+  "gpt-5.4": {
+   "display": "GPT-5.4",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-5.4",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.25,
+    "input_cache_miss": 2.5,
+    "output": 15.0
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 0.5,
+      "input_cache_miss": 5.0,
+      "output": 22.5
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
   },
   "gpt-5.5": {
    "display": "GPT-5.5",
@@ -128,6 +173,78 @@
     }
    ]
   },
+  "gpt-5.6-luna": {
+   "display": "GPT-5.6-Luna",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-5.6-luna",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.02,
+    "input_cache_miss": 0.2,
+    "output": 1.2
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 0.04,
+      "input_cache_miss": 0.4,
+      "output": 1.8
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
+  },
+  "gpt-5.6-sol": {
+   "display": "GPT-5.6-Sol",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-5.6-sol",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.5,
+    "input_cache_miss": 5.0,
+    "output": 30.0
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 1.0,
+      "input_cache_miss": 10.0,
+      "output": 45.0
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
+  },
+  "gpt-5.6-terra": {
+   "display": "GPT-5.6-Terra",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-5.6-terra",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.2,
+    "input_cache_miss": 2.0,
+    "output": 12.0
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 0.4,
+      "input_cache_miss": 4.0,
+      "output": 18.0
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
+  },
   "gpt-6-astra": {
    "display": "GPT-6-Astra",
    "source": "openrouter",
@@ -151,188 +268,243 @@
     }
    ]
   },
-  "grok-4": {
-   "display": "Grok-4",
+  "gpt-6-luna": {
+   "display": "GPT-6-Luna",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "x-ai/grok-4.3",
+   "or_id": "openai/gpt-6-luna",
    "exact": false,
    "flat": {
-    "input_cache_hit": 0.2,
-    "input_cache_miss": 1.25,
-    "output": 2.5
+    "input_cache_hit": 0.01,
+    "input_cache_miss": 0.1,
+    "output": 0.5
    },
    "bands": [
     {
-     "min_prompt_tokens": 200000,
+     "min_prompt_tokens": 272000,
      "flat": {
-      "input_cache_hit": 0.4,
-      "input_cache_miss": 2.5,
-      "output": 5.0
+      "input_cache_hit": 0.02,
+      "input_cache_miss": 0.2,
+      "output": 0.75
      }
     }
    ],
-   "note": "同系列 Grok-4.3 参考价"
-  },
-  "kimi-k2": {
-   "display": "Kimi-K2-0905",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "moonshotai/kimi-k2-0905",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.6,
-    "input_cache_miss": 0.6,
-    "output": 2.5
-   }
-  },
-  "gemini_2.5_flash": {
-   "display": "Gemini-2.5-Flash",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "google/gemini-2.5-flash",
-   "exact": false,
-   "flat": {
-    "input_cache_hit": 0.03,
-    "input_cache_miss": 0.3,
-    "output": 2.5
-   },
    "note": "按官方模型名匹配"
   },
-  "gemini-3-pro": {
-   "display": "Gemini-2.5-Pro",
+  "gpt-6-sol": {
+   "display": "GPT-6-Sol",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "google/gemini-2.5-pro",
+   "or_id": "openai/gpt-6-sol",
    "exact": false,
    "flat": {
-    "input_cache_hit": 0.125,
-    "input_cache_miss": 1.25,
+    "input_cache_hit": 0.2,
+    "input_cache_miss": 2.0,
     "output": 10.0
    },
    "bands": [
     {
-     "min_prompt_tokens": 200000,
+     "min_prompt_tokens": 272000,
      "flat": {
-      "input_cache_hit": 0.25,
-      "input_cache_miss": 2.5,
+      "input_cache_hit": 0.4,
+      "input_cache_miss": 4.0,
       "output": 15.0
      }
     }
    ],
    "note": "按官方模型名匹配"
   },
-  "refactor_scoper": {
-   "display": "gemini-2.5-flash",
+  "gpt-6.1-sol": {
+   "display": "GPT-6.1-Sol",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "google/gemini-2.5-flash",
+   "or_id": "openai/gpt-6.1-sol",
    "exact": false,
    "flat": {
-    "input_cache_hit": 0.03,
-    "input_cache_miss": 0.3,
+    "input_cache_hit": 0.1,
+    "input_cache_miss": 2.0,
+    "output": 10.0
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 0.2,
+      "input_cache_miss": 4.0,
+      "output": 15.0
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
+  },
+  "gpt-6.1-terra": {
+   "display": "GPT-6.1-Terra",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-6.1-terra",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.05,
+    "input_cache_miss": 1.0,
+    "output": 5.0
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 0.1,
+      "input_cache_miss": 2.0,
+      "output": 7.5
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
+  },
+  "gpt-6.2-astra": {
+   "display": "GPT-6.2-Astra",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-6.2-astra",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.4,
+    "input_cache_miss": 8.0,
+    "output": 40.0
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 0.8,
+      "input_cache_miss": 16.0,
+      "output": 60.0
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
+  },
+  "gpt-6.2-sol": {
+   "display": "GPT-6.2-Sol",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "openai/gpt-6.2-sol",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.1,
+    "input_cache_miss": 2.0,
+    "output": 10.0
+   },
+   "bands": [
+    {
+     "min_prompt_tokens": 272000,
+     "flat": {
+      "input_cache_hit": 0.2,
+      "input_cache_miss": 4.0,
+      "output": 15.0
+     }
+    }
+   ],
+   "note": "按官方模型名匹配"
+  },
+  "kimi-k2.5": {
+   "display": "Kimi-K2.5",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "moonshotai/kimi-k2.5",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.15,
+    "input_cache_miss": 0.5,
     "output": 2.5
    },
    "note": "按官方模型名匹配"
   },
-  "refactor_finder": {
-   "display": "gemini-2.5-flash",
+  "kimi-k2.7-code": {
+   "display": "Kimi-K2.7-Code",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "google/gemini-2.5-flash",
-   "exact": false,
+   "or_id": "moonshotai/kimi-k2.7-code",
+   "exact": true,
    "flat": {
-    "input_cache_hit": 0.03,
-    "input_cache_miss": 0.3,
-    "output": 2.5
-   },
-   "note": "按官方模型名匹配"
+    "input_cache_hit": 0.15,
+    "input_cache_miss": 0.63,
+    "output": 3.5
+   }
   },
-  "refactor_planner": {
-   "display": "gemini-2.5-flash",
+  "kimi-k3": {
+   "display": "Kimi-K3",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "google/gemini-2.5-flash",
-   "exact": false,
+   "or_id": "moonshotai/kimi-k3",
+   "exact": true,
    "flat": {
-    "input_cache_hit": 0.03,
-    "input_cache_miss": 0.3,
-    "output": 2.5
-   },
-   "note": "按官方模型名匹配"
+    "input_cache_hit": 0.182,
+    "input_cache_miss": 0.192,
+    "output": 15.9
+   }
   },
-  "refactor_incrementer": {
-   "display": "gemini-2.5-flash",
+  "minimax-m2.7": {
+   "display": "MiniMax-M2.7",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "google/gemini-2.5-flash",
-   "exact": false,
-   "flat": {
-    "input_cache_hit": 0.03,
-    "input_cache_miss": 0.3,
-    "output": 2.5
-   },
-   "note": "按官方模型名匹配"
-  },
-  "gemini-3-flash-solo": {
-   "display": "Gemini-2.5-Flash",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "google/gemini-2.5-flash",
-   "exact": false,
-   "flat": {
-    "input_cache_hit": 0.03,
-    "input_cache_miss": 0.3,
-    "output": 2.5
-   },
-   "note": "按官方模型名匹配"
-  },
-  "kimi-k2-0905": {
-   "display": "Kimi-K2-0905",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "moonshotai/kimi-k2-0905",
+   "or_id": "minimax/minimax-m2.7",
    "exact": false,
    "flat": {
     "input_cache_hit": 0.6,
     "input_cache_miss": 0.6,
-    "output": 2.5
+    "output": 1.8
    },
    "note": "按官方模型名匹配"
   },
-  "Doubao-Seed-Code": {
-   "display": "Seed-Code",
+  "minimax-m3": {
+   "display": "MiniMax-M3",
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "bytedance-seed/seed-2.0-code",
+   "or_id": "minimax/minimax-m3",
+   "exact": true,
+   "flat": {
+    "input_cache_hit": 0.06,
+    "input_cache_miss": 0.3,
+    "output": 1.2
+   }
+  },
+  "deepseek-v3.2": {
+   "display": "DeepSeek-V3.2",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "deepseek/deepseek-v3.2",
    "exact": false,
    "flat": {
-    "input_cache_hit": 0.5,
+    "input_cache_hit": 0.028,
+    "input_cache_miss": 0.28,
+    "output": 0.42
+   },
+   "note": "按官方模型名匹配"
+  },
+  "gemini-3-flash-premium": {
+   "display": "Gemini-3-Flash-Preview",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "google/gemini-3-flash-preview",
+   "exact": true,
+   "flat": {
+    "input_cache_hit": 0.05,
     "input_cache_miss": 0.5,
     "output": 3.0
-   },
-   "bands": [
-    {
-     "min_prompt_tokens": 128000,
-     "flat": {
-      "input_cache_hit": 1.0,
-      "input_cache_miss": 1.0,
-      "output": 6.0
-     }
-    }
-   ],
-   "note": "同系列 Seed-2.0-Code 参考价"
+   }
   },
   "DeepSeek-V4-Flash-Official": {
    "display": "DeepSeek-V4-Flash",
@@ -342,9 +514,9 @@
    "or_id": "deepseek/deepseek-v4-flash",
    "exact": true,
    "flat": {
-    "input_cache_hit": 0.0182,
-    "input_cache_miss": 0.091,
-    "output": 0.182
+    "input_cache_hit": 0.018,
+    "input_cache_miss": 0.09,
+    "output": 0.18
    }
   },
   "DeepSeek-V4-Pro-Official": {
@@ -355,35 +527,9 @@
    "or_id": "deepseek/deepseek-v4-pro",
    "exact": true,
    "flat": {
-    "input_cache_hit": 0.0174,
-    "input_cache_miss": 0.2088,
-    "output": 0.4176
-   }
-  },
-  "deepseek-v4.1-flash": {
-   "display": "DeepSeek-V4.1-Flash",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "deepseek/deepseek-v4.1-flash",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.0016,
-    "input_cache_miss": 0.04,
-    "output": 0.144
-   }
-  },
-  "glm-5.2": {
-   "display": "GLM-5.2",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "z-ai/glm-5.2",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.14,
-    "input_cache_miss": 0.62,
-    "output": 2.42
+    "input_cache_hit": 0.2,
+    "input_cache_miss": 0.89,
+    "output": 1.5069
    }
   },
   "glm-5.3": {
@@ -394,8 +540,8 @@
    "or_id": "z-ai/glm-5.3",
    "exact": true,
    "flat": {
-    "input_cache_hit": 0.078,
-    "input_cache_miss": 0.079,
+    "input_cache_hit": 0.0689,
+    "input_cache_miss": 0.0697,
     "output": 1.4
    }
   },
@@ -407,9 +553,9 @@
    "or_id": "z-ai/glm-5.3-flash",
    "exact": true,
    "flat": {
-    "input_cache_hit": 0.006,
-    "input_cache_miss": 0.048,
-    "output": 0.2
+    "input_cache_hit": 0.03,
+    "input_cache_miss": 0.15,
+    "output": 0.5
    }
   },
   "glm-5.3-flashx": {
@@ -420,7 +566,7 @@
    "or_id": "z-ai/glm-5.3-flashx",
    "exact": true,
    "flat": {
-    "input_cache_hit": 0.09,
+    "input_cache_hit": 0.075,
     "input_cache_miss": 0.37,
     "output": 1.25
    }
@@ -433,24 +579,11 @@
    "or_id": "moonshotai/kimi-k2.7-code",
    "exact": false,
    "flat": {
-    "input_cache_hit": 0.18,
-    "input_cache_miss": 0.6712,
-    "output": 3.35
+    "input_cache_hit": 0.15,
+    "input_cache_miss": 0.63,
+    "output": 3.5
    },
    "note": "Kimi K2.7-Code 同系列参考价"
-  },
-  "kimi-k3": {
-   "display": "Kimi-K3",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "moonshotai/kimi-k3",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.21,
-    "input_cache_miss": 0.249,
-    "output": 11.936
-   }
   },
   "mimo-v2.6-flash": {
    "display": "MiMo-V2.6-Flash",
@@ -476,19 +609,6 @@
     "input_cache_hit": 0.0036,
     "input_cache_miss": 0.435,
     "output": 0.87
-   }
-  },
-  "minimax-m3": {
-   "display": "MiniMax-M3",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "minimax/minimax-m3",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.06,
-    "input_cache_miss": 0.3,
-    "output": 1.2
    }
   },
   "qwen-3.7-plus": {
@@ -558,15 +678,30 @@
    "source": "openrouter",
    "currency": "USD",
    "unit": 1000000,
-   "or_id": "stepfun/step-5-preview",
-   "exact": true,
+   "or_id": "stepfun/step-5",
+   "exact": false,
    "flat": {
     "input_cache_hit": 0.1,
     "input_cache_miss": 1.0,
     "output": 2.7
-   }
+   },
+   "note": "Step-5 参考价"
   },
   "deepseek-V3.1": {
+   "display": "DeepSeek-V3.1-Terminus",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "deepseek/deepseek-v3.1-terminus",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.27,
+    "input_cache_miss": 0.27,
+    "output": 1.0
+   },
+   "note": "按官方模型名匹配"
+  },
+  "code-review-judge": {
    "display": "DeepSeek-V3.1-Terminus",
    "source": "openrouter",
    "currency": "USD",
@@ -588,9 +723,65 @@
    "or_id": "z-ai/glm-4.7",
    "exact": false,
    "flat": {
-    "input_cache_hit": 0.099,
-    "input_cache_miss": 0.54,
-    "output": 1.98
+    "input_cache_hit": 0.08,
+    "input_cache_miss": 0.4,
+    "output": 1.75
+   },
+   "note": "按官方模型名匹配"
+  },
+  "refactor_scoper": {
+   "display": "glm-4.7",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "z-ai/glm-4.7",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.08,
+    "input_cache_miss": 0.4,
+    "output": 1.75
+   },
+   "note": "按官方模型名匹配"
+  },
+  "refactor_finder": {
+   "display": "glm-4.7",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "z-ai/glm-4.7",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.08,
+    "input_cache_miss": 0.4,
+    "output": 1.75
+   },
+   "note": "按官方模型名匹配"
+  },
+  "refactor_planner": {
+   "display": "glm-4.7",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "z-ai/glm-4.7",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.08,
+    "input_cache_miss": 0.4,
+    "output": 1.75
+   },
+   "note": "按官方模型名匹配"
+  },
+  "refactor_incrementer": {
+   "display": "glm-4.7",
+   "source": "openrouter",
+   "currency": "USD",
+   "unit": 1000000,
+   "or_id": "z-ai/glm-4.7",
+   "exact": false,
+   "flat": {
+    "input_cache_hit": 0.08,
+    "input_cache_miss": 0.4,
+    "output": 1.75
    },
    "note": "按官方模型名匹配"
   },
@@ -602,36 +793,9 @@
    "or_id": "moonshotai/kimi-k2.6",
    "exact": false,
    "flat": {
-    "input_cache_hit": 0.15,
-    "input_cache_miss": 0.65,
-    "output": 3.41
-   },
-   "note": "按官方模型名匹配"
-  },
-  "kimi-k2.7-code": {
-   "display": "Kimi-K2.7-Code",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "moonshotai/kimi-k2.7-code",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.18,
-    "input_cache_miss": 0.6712,
-    "output": 3.35
-   }
-  },
-  "minimax-m2.7": {
-   "display": "MiniMax-M2.7",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "minimax/minimax-m2.7",
-   "exact": false,
-   "flat": {
-    "input_cache_hit": 0.06,
-    "input_cache_miss": 0.3,
-    "output": 1.2
+    "input_cache_hit": 0.16,
+    "input_cache_miss": 0.95,
+    "output": 4.0
    },
    "note": "按官方模型名匹配"
   },
@@ -681,22 +845,9 @@
    "or_id": "deepseek/deepseek-chat-v3-0324",
    "exact": true,
    "flat": {
-    "input_cache_hit": 0.11,
-    "input_cache_miss": 0.29,
-    "output": 1.14
-   }
-  },
-  "deepseek-R1": {
-   "display": "DeepSeek-R1",
-   "source": "openrouter",
-   "currency": "USD",
-   "unit": 1000000,
-   "or_id": "deepseek/deepseek-r1",
-   "exact": true,
-   "flat": {
-    "input_cache_hit": 0.7,
-    "input_cache_miss": 0.7,
-    "output": 2.5
+    "input_cache_hit": 0.25,
+    "input_cache_miss": 0.25,
+    "output": 1.0
    }
   }
  }

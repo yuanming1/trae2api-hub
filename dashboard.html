@@ -7034,8 +7034,10 @@ async function loadInsights(showToast){
       getJSON("/credits/summary").catch(() => null),
     ]);
     const cost = usage && usage.cost_usd != null ? usage.cost_usd : null;
-    const unpriced = (pricing && pricing.unpriced) || [];
-    const pricedTotal = Object.keys((pricing && pricing.table) || {}).length + unpriced.length;
+    // /pricing 不可用、或网关还是旧版本（响应里没有 unpriced）时是 null：
+    // 不能当成「0 个未定价」——那会把「不知道」说成「全部模型已定价」。
+    const unpriced = Array.isArray(pricing && pricing.unpriced) ? pricing.unpriced : null;
+    const pricedTotal = unpriced ? Object.keys(pricing.table || {}).length + unpriced.length : 0;
     const gs = (grants && grants.summary) || {};
     INSIGHT_GRANTS = (grants && grants.rows) || [];
     INSIGHT_REMAIN = (remain && remain.rows) || [];
@@ -7049,7 +7051,7 @@ async function loadInsights(showToast){
     const minDays = tightest ? tightest.days_left : null;
 
     // issue #98：5 秒轮询时数据没变就不重绘（否则数字滚动/进度条每 5 秒重播）
-    const _sig = JSON.stringify([cost, unpriced.length, gs.count, gs.remain, gs.size,
+    const _sig = JSON.stringify([cost, unpriced ? unpriced.length : -1, gs.count, gs.remain, gs.size,
       minDays, asum.ok, asum.failed, asum.earned_credits,
       INSIGHT_GRANTS.slice(0, 50).map(r => [r.account, r.name, r.size, r.remain, r.used, r.expires_at]),
       INSIGHT_REMAIN, INSIGHT_ACTIVITY.length]);
@@ -7064,10 +7066,14 @@ async function loadInsights(showToast){
     cards.innerHTML =
       _insightCard({ icon: INSIGHT_ICONS.cost, id: "insCost", bar: "insCostBar",
         label: "API 等价花费（参考 OpenRouter 价）",
-        tip: "按缓存命中 / 未命中输入与输出三档单价折算，仅估算，不能用于结算",
-        sub: unpriced.length
-          ? (unpriced.length + " 个模型未定价 · 见 <code>usage/pricing-overrides.json</code>")
-          : "全部模型已定价" })
+        // 未定价的模型名放进 tooltip 第二行（i18n 按行查表，首行不受影响）。
+        tip: "按缓存命中 / 未命中输入与输出三档单价折算，仅估算，不能用于结算"
+          + (unpriced && unpriced.length ? "\n未定价：" + unpriced.join("、") : ""),
+        sub: unpriced == null
+          ? "参考价表暂不可用"
+          : (unpriced.length
+            ? (unpriced.length + " 个模型未定价 · 见 <code>usage/pricing-overrides.json</code>")
+            : "全部模型已定价") })
       + _insightCard({ icon: INSIGHT_ICONS.grants, id: "insGrants", bar: "insGrantsBar",
         label: "积分包 / 获取记录",
         sub: "剩余 " + fmt(gs.remain) + " / 面额 " + fmt(gs.size) })

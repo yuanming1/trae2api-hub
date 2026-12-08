@@ -26,8 +26,8 @@ MANUAL = {
     "aws_claude_4.6_sonnet": "anthropic/claude-sonnet-4.6",
     "gpt-6-astra": "openai/gpt-6-astra",
     "gpt-5.5": "openai/gpt-5.5",
-    "gemini_3.1_pro": "google/gemini-3.1-pro-preview",
-    "gemini_3_flash": "google/gemini-3-flash-preview",
+    "gemini-3.1-pro": "google/gemini-3.1-pro-preview",
+    "gemini-3-flash-premium": "google/gemini-3-flash-preview",
     "gemini-2.5-pro-latest": "google/gemini-2.5-pro",
     "gemini_2.5_flash_premium": "google/gemini-2.5-flash",
     "kimi-k2": "moonshotai/kimi-k2-0905",
@@ -45,7 +45,6 @@ MANUAL = {
     "deepseek-R1": "deepseek/deepseek-r1",
     "mimo-v2.6-flash": "xiaomi/mimo-v2.6-flash",
     "mimo-v2.6-pro": "xiaomi/mimo-v2.6-pro",
-    "step-5-preview": "stepfun/step-5-preview",
     "qwen3.8-flash": "qwen/qwen3.8-flash",
     "qwen3.8-max": "qwen/qwen3.8-max-prime",
     "qwen-3.7-plus": "qwen/qwen3.7-plus",
@@ -55,9 +54,9 @@ MANUAL = {
 # 同系列近似（exact=False，note 说明；只在没有精确名时使用）
 APPROX = {
     "deepseek-V3": ("deepseek/deepseek-chat-v3.1", "同系列 V3.1 参考价"),
-    "Doubao-Seed-Code": ("bytedance-seed/seed-2.0-code", "同系列 Seed-2.0-Code 参考价"),
     "grok-4": ("x-ai/grok-4.3", "同系列 Grok-4.3 参考价"),
     "kimi-k2.8-preview": ("moonshotai/kimi-k2.7-code", "Kimi K2.7-Code 同系列参考价"),
+    "step-5-preview": ("stepfun/step-5", "Step-5 参考价"),
 }
 
 USD_CNY = 7.1

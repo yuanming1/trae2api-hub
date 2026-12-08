@@ -94,6 +94,49 @@ test('用量洞察显示签到百分比并选出最快耗尽账号', async () =>
   assert.strictEqual(elements.get('insDays').textContent, '—');
 });
 
+test('等价花费卡片：金额、未定价清单与旧网关兜底', async () => {
+  const elements = new Map(['insightCards', 'insCost', 'insCostBar'].map(id => [id, { style: {} }]));
+  const response = new Map();
+  const source = extract('function _usd(v)', 'function _stagger(i)')
+    + extract('function _formatDaysLeft(days)', 'function renderRemaining()');
+  const loadInsights = new Function('document', 'getJSON', 'requestAnimationFrame', `
+    const INSIGHT_ICONS = {};
+    let INSIGHT_GRANTS, INSIGHT_REMAIN, INSIGHT_ACTIVITY, INSIGHT_SIG;
+    let INSIGHT_ANIMATE = false;
+    const fmt = value => String(value || 0);
+    const esc = String;
+    const renderCreditsComposition = () => {};
+    const renderGrants = () => {};
+    const renderRemaining = () => {};
+    const renderActivity = () => {};
+    ${source}
+    return loadInsights;
+  `)({ getElementById: id => elements.get(id) }, async url => response.get(url), fn => fn());
+
+  response.set('/usage', { cost_usd: 42.7076 });
+  response.set('/pricing', { table: { 'glm-5.3': {}, 'GLM-5.3-FlashX': {} },
+    unpriced: ['auto', 'Doubao-Seed-2.1-Pro'] });
+  await loadInsights(false);
+  assert.strictEqual(elements.get('insCost').textContent, '$42.71');
+  let html = elements.get('insightCards').innerHTML;
+  assert.ok(html.includes('2 个模型未定价'), html);
+  // 未定价的模型名进 tooltip 第二行：要补 pricing-overrides.json 得先知道是谁。
+  assert.ok(html.includes('未定价：auto、Doubao-Seed-2.1-Pro'), html);
+  assert.ok(!html.includes('全部模型已定价'), html);
+  assert.strictEqual(elements.get('insCostBar').style.width, '50%');   // 4 个用过，2 个有价
+
+  response.set('/pricing', { table: { 'glm-5.3': {} }, unpriced: [] });
+  await loadInsights(false);
+  assert.ok(elements.get('insightCards').innerHTML.includes('全部模型已定价'));
+
+  // 旧网关 / 请求失败：响应里没有 unpriced，不能说成「0 个未定价」。
+  response.set('/pricing', { prices: {}, overrides: {} });
+  await loadInsights(false);
+  html = elements.get('insightCards').innerHTML;
+  assert.ok(html.includes('参考价表暂不可用'), html);
+  assert.ok(!html.includes('全部模型已定价'), html);
+});
+
 let contracts = null;
 check('抽取导入/上下文契约纯函数', () => {
   contracts = loadContracts();
