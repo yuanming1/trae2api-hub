@@ -28,6 +28,8 @@ DECLARED = "get_weather"                # 请求声明的唯一工具
 STRAY = "web_search"                    # 上游越界吐出的名字
 PROMPT = "weather in Beijing?"
 USAGE = ('"prompt_tokens":3,"completion_tokens":2,"total_tokens":5')
+PNG = ("data:image/png;base64,"        # 1x1 PNG：tool 回执带图的内联图夹具
+       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")
 
 
 def _frames(text_before=""):
@@ -296,7 +298,10 @@ class StrayToolHTTP(_TransportFixture, unittest.TestCase):
     # ---- 本地校验拒绝：必须以 400 + 原文回客户端，不能变成 502 "upstream status 400" ----
     # 实测线上一夜 162 条 502/upstream status 400，真身是会话里一张 SOLO 不接受的图片；
     # open_upstream 同步抛的 UpstreamStatus(400, detail) 此前掉进泛型 except，detail 全丢。
+    # 2026-12-04 起 glm-5.3 在 _SOLO_IMAGE_UNSUPPORTED 名单里（带图占位替换），这些
+    # 用例换成 Seed-Code（识图模型）保持"本地 400 + 原文"路径的覆盖。
     REMOTE_IMAGE_DETAIL = "remote URLs are not supported"
+    REMOTE_IMAGE_MODEL = "Doubao-Seed-Code"
 
     def _assert_local_400(self, status, body):
         self.assertEqual(status, 400, body)
@@ -310,7 +315,7 @@ class StrayToolHTTP(_TransportFixture, unittest.TestCase):
     def test_anthropic_remote_image_is_400_with_detail(self):
         """/v1/messages：外链图片 -> 400 + "remote URLs are not supported"（此前 502）。"""
         status, body = self.post("/v1/messages", {
-            "model": "GLM-5.3", "max_tokens": 32, "stream": False,
+            "model": self.REMOTE_IMAGE_MODEL, "max_tokens": 32, "stream": False,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "这是什么"},
                 {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]}]})
@@ -320,33 +325,78 @@ class StrayToolHTTP(_TransportFixture, unittest.TestCase):
     def test_responses_remote_image_is_400_with_detail(self):
         """/v1/responses：input_image 外链 -> 400 + 原文。"""
         status, body = self.post("/v1/responses", {
-            "model": "glm-5.3", "stream": False,
+            "model": self.REMOTE_IMAGE_MODEL, "stream": False,
             "input": [{"role": "user", "content": [
                 {"type": "input_text", "text": "这是什么"},
                 {"type": "input_image", "image_url": "https://example.com/a.png"}]}]})
         self._assert_local_400(status, body)
         self.assertEqual(self.requests, [])
 
+    def test_responses_tool_output_image_is_moved_into_a_user_message(self):
+        """/v1/responses：function_call_output.output 带 input_image（Codex 的 view_image /
+        回图的 MCP 工具）。原先本地 400 "SOLO images are supported only in user messages"，
+        而历史每轮回灌 -> 会话每轮必挂（KR 2026-12-01、12-07 共 9 次）。
+        现在：回执原位留说明，图挪进回执之后的一条 user 消息。"""
+        status, body = self.post("/v1/responses", {
+            "model": self.REMOTE_IMAGE_MODEL, "stream": True,
+            "tools": [{"type": "function", "name": "view_image", "parameters": {"type": "object"}}],
+            "input": [
+                {"role": "user", "content": "look at a.png"},
+                {"type": "function_call", "call_id": "c_img", "name": "view_image", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c_img", "output": [
+                    {"type": "input_text", "text": "Attached image: a.png"},
+                    {"type": "input_image", "image_url": PNG}]},
+            ]})
+        self.assertEqual(status, 200, body)
+        sent = self._upstream_messages()
+        self.assertEqual([m["role"] for m in sent], ["user", "assistant", "tool", "user"], sent)
+        self.assertEqual(sent[2]["content"], [
+            {"type": "text", "text": "Attached image: a.png"},
+            {"type": "text", "text": P._SOLO_IMAGE_MOVED_NOTE}], sent)
+        self.assertEqual(sent[3]["content"], [
+            {"type": "text", "text": "[image 1 from tool call c_img (view_image)]"},
+            {"type": "image_url", "image_url": {"url": PNG}}], sent)
+
     def test_chat_compact_alias_remote_image_is_400_with_detail(self):
-        """/v1/chat/completions 用别名（走 open_upstream 守卫路）-> 400 + 原文（此前 502）。"""
+        """/v1/chat/completions 用别名（走 open_upstream 守卫路）。
+
+        2026-12-04：glm53 解析到 glm-5.3（不识图名单）后，外链图落占位替换，
+        不再本地 400；这条用例保留"别名也能进守卫"的覆盖，断言新行为。"""
         status, body = self.post("/v1/chat/completions", {
             "model": "glm53", "stream": False,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "这是什么"},
                 {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]})
-        self._assert_local_400(status, body)
-        self.assertEqual(self.requests, [])
+        self.assertEqual(status, 200, body)
+        sent = self._upstream_messages()
+        self.assertIn(P._SOLO_IMAGE_PLACEHOLDER,
+                      json.dumps(sent, ensure_ascii=False))
 
     def test_chat_catalog_name_remote_image_still_400(self):
-        """对照：目录名走 _handle_agent_solo，本来就正确回 400 + 原文，保持不变。"""
+        """对照：目录名走 _handle_agent_solo，本来就正确回 400 + 原文，保持不变。
+
+        （Seed-Code 识图：外链 URL 本地校验拒绝，与 glm-5.3 的占位替换是两条路。）"""
         status, body = self.post("/v1/chat/completions", {
-            "model": "GLM-5.3", "stream": False,
+            "model": self.REMOTE_IMAGE_MODEL, "stream": False,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "这是什么"},
                 {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]})
         self.assertEqual(status, 400, body)
         self.assertIn(self.REMOTE_IMAGE_DETAIL, body)
         self.assertEqual(self.requests, [])
+
+    def test_unsupported_model_remote_image_becomes_placeholder_not_400(self):
+        """glm-5.3（不识图名单）外链图：不再本地 400，改成官方占位文本发上游。"""
+        status, body = self.post("/v1/chat/completions", {
+            "model": "GLM-5.3", "stream": False,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "这是什么"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]})
+        self.assertEqual(status, 200, body)
+        sent = self._upstream_messages()
+        self.assertIn(P._SOLO_IMAGE_PLACEHOLDER,
+                      json.dumps(sent, ensure_ascii=False))
+        self.assertNotIn("example.com", json.dumps(sent, ensure_ascii=False))
 
 
 def _call(call_id, name, arguments='{"city":"x"}'):

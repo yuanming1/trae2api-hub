@@ -6158,14 +6158,31 @@ _SOLO_IMAGE_TOTAL_LIMIT = 10 * 1024 * 1024
 _SOLO_IMAGE_HEADERS = frozenset("data:" + mime + ";base64" for mime in
                                ("image/png", "image/jpeg", "image/webp", "image/gif"))
 
+# SOLO 通道（llm_utils_chat）会拒收这些模型的非 text part（1210，Trae 包成 3003，
+# 网关当瞬时故障重试 3 次后回 502）。官方客户端同款行为：按 support_read_image
+# 门控，不支持图时把图片 part 替换成占位文本（ai_agent.dll 取证原文）。
+# 名单来自 KR 实测（2026-12-04）+ 官方客户端行为：
+#   glm-5.3 带图 1210（用户报错）；DeepSeek-V4-Flash/Pro 官方确认不支持；
+#   glm-5.2 目录 multimodal=False 但实测识图（已从 live 目录下线）；
+#   glm-5.3-flash 目录 multimodal=True 未见拒收——先不放，实测出问题再补。
+# 注意：别用目录 multimodal 标志当门控（glm-5.2 反例）。
+_SOLO_IMAGE_UNSUPPORTED = frozenset({
+    "glm-5.3", "DeepSeek-V4-Flash-Official", "DeepSeek-V4-Pro-Official",
+})
+_SOLO_IMAGE_PLACEHOLDER = ("[The current model does not support image input. "
+                           "Image content is omitted.]")
+# 上游只收 user 消息里的图，但 Codex 的 view_image / 回图的 MCP 工具会把图放进
+# function_call_output（转成 chat 即 role:"tool"）。原先这类图本地 400，而这段历史
+# 每轮都回灌——会话从此每轮必挂，只能重开（KR 2026-12-01、12-07 共 9 次）。
+# 现在：原位留一行说明，图挪进整串回执之后的一条 user 消息（见 _solo_messages）。
+_SOLO_IMAGE_MOVED_NOTE = "[image delivered in a separate user message]"
+
 
 class SoloImageError(ValueError):
     """An invalid or unsupported image in the request, not an upstream error."""
 
 
-def _solo_inline_image(part, role, remaining):
-    if role != "user":
-        raise SoloImageError("SOLO images are supported only in user messages")
+def _solo_inline_image(part, remaining):
     image = part.get("image_url")
     url = image.get("url") if isinstance(image, dict) else None
     if part.get("type") != "image_url" or not isinstance(url, str):
@@ -6187,7 +6204,12 @@ def _solo_inline_image(part, role, remaining):
     return {"type": "image_url", "image_url": {"url": url}}, len(decoded)
 
 
-def _solo_blocks(content, role, remaining):
+def _solo_blocks(content, role, remaining, moved, model=None, source=None):
+    """content parts -> SOLO blocks。非 user 消息里的图校验后交给 moved 挪走。
+
+    moved 收 (来源说明, image 块)；原位留 _SOLO_IMAGE_MOVED_NOTE，所以只有图的
+    tool 回执也不会变成空消息被剔掉（否则 assistant.tool_calls 缺回执）。
+    """
     blocks = []
     for part in content:
         if not isinstance(part, dict):
@@ -6196,16 +6218,25 @@ def _solo_blocks(content, role, remaining):
         if ptype in ("text", "input_text", "output_text"):
             blocks.append({"type": "text", "text": str(part.get("text") or "")})
         elif ptype in ("image_url", "input_image", "image") or "image_url" in part:
-            image, size = _solo_inline_image(part, role, remaining)
-            blocks.append(image)
+            if model in _SOLO_IMAGE_UNSUPPORTED:
+                # 该模型在 SOLO 通道不识图：跟官方客户端一致，把图替换成占位文本，
+                # 否则上游 1210 -> 3003 -> 网关重试 3 次 -> 502。
+                blocks.append({"type": "text", "text": _SOLO_IMAGE_PLACEHOLDER})
+                continue
+            image, size = _solo_inline_image(part, remaining)
             remaining -= size
+            if role != "user":
+                moved.append((source, image))
+                blocks.append({"type": "text", "text": _SOLO_IMAGE_MOVED_NOTE})
+            else:
+                blocks.append(image)
     return blocks, remaining
 
 
-def _solo_messages(payload):
+def _solo_messages(payload, model=None):
     """调用方 messages -> SOLO messages（保留工具往返需要的消息结构）。
 
-    三个上游约束：
+    四个上游约束：
       · assistant 消息即使 content=null，只要带 tool_calls 也必须保留，否则上游把这轮
         工具调用当成不存在，多轮往返 /v1/chat/completions 直接掉链子；
       · tool 回执上游要 tool_call_id + name，而 OpenAI 的 tool 消息只有 tool_call_id，
@@ -6214,7 +6245,9 @@ def _solo_messages(payload):
         客户端后又被回灌）时，上游回 4001 "the param is invalid"，而且这个会话之后每一轮
         都带着这段历史、每一轮都 400（实测一夜 162 次）。所以回灌前把这类 tool_calls
         及其 tool 回执一并剔掉。只在请求声明了 tools 时过滤，没声明 tools 的保持原样
-        （与响应侧守卫同一口径）。
+        （与响应侧守卫同一口径）；
+      · 图只能出现在 user 消息里：tool 回执 / assistant / system 带的图挪进紧随其后
+        的一条 user 消息，但不插在两串 tool 回执中间（不打断工具序列）。
     """
     allowed = _tool_names_from_payload(payload)
     id_to_name = {}
@@ -6234,21 +6267,44 @@ def _solo_messages(payload):
     messages = []
     dropped_calls, dropped_names, dropped_results = 0, set(), 0
     remaining_image_bytes = _SOLO_IMAGE_TOTAL_LIMIT
+    moved_images, moved_total = [], 0     # 非 user 消息里挪出来的图：(来源说明, image 块)
+
+    def flush_moved_images():
+        """挪出来的图并成一条 user 消息；调用时机保证它落在整串 tool 回执之后。"""
+        nonlocal moved_total
+        moved_total += len(moved_images)
+        content = []
+        for n, (source, image) in enumerate(moved_images, 1):
+            content.append({"type": "text", "text": "[image %d from %s]" % (n, source)})
+            content.append(image)
+        if content:
+            messages.append({"role": "user", "content": content})
+        del moved_images[:]
+
     for item in payload.get("messages") or []:
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "user")
         if role == "developer":
             role = "system"
+        if role != "tool":
+            flush_moved_images()
+        call_id = name = ""
+        source = "%s message" % role
+        if role == "tool":
+            call_id = str(item.get("tool_call_id") or "").strip()
+            name = id_to_name.get(call_id) or str(item.get("name") or "").strip()
+            source = "tool call %s%s" % (call_id or "?", " (%s)" % name if name else "")
+        moved_here = len(moved_images)
         content = item.get("content")
         if isinstance(content, str):
             blocks = [{"type": "text", "text": content}]
         elif isinstance(content, dict):
             blocks, remaining_image_bytes = _solo_blocks(
-                [content], item.get("role"), remaining_image_bytes)
+                [content], role, remaining_image_bytes, moved_images, model=model, source=source)
         elif isinstance(content, list):
             blocks, remaining_image_bytes = _solo_blocks(
-                content, item.get("role"), remaining_image_bytes)
+                content, role, remaining_image_bytes, moved_images, model=model, source=source)
         elif content is None:
             blocks = []
         else:
@@ -6286,12 +6342,12 @@ def _solo_messages(payload):
             if calls:
                 message["tool_calls"] = calls
         elif role == "tool":
-            call_id = str(item.get("tool_call_id") or "").strip()
             if call_id and call_id in stray_ids:
                 # 越界调用的回执一并剔掉，否则上游 4027 tool_call_id is not found
+                # （它带的图同样不留，否则 user 消息里会凭空多出一张无主的图）
                 dropped_results += 1
+                del moved_images[moved_here:]
                 continue
-            name = id_to_name.get(call_id) or str(item.get("name") or "").strip()
             if not call_id:
                 raise RuntimeError("tool 消息缺少 tool_call_id，无法回灌上游")
             if not name:
@@ -6301,6 +6357,10 @@ def _solo_messages(payload):
         if not message["content"] and not message.get("tool_calls"):
             continue
         messages.append(message)
+    flush_moved_images()
+    if moved_total:
+        log("SOLO moved %d image(s) from non-user messages into a user message | model=%s"
+            % (moved_total, payload.get("model")), tag="chat")
     if dropped_calls or dropped_results:
         log("SOLO history dropped tool_calls outside the requested tools: "
             "%d call(s) [%s], %d result(s) | requested=%s | model=%s"
@@ -6339,7 +6399,7 @@ def _solo_tool_calls(slots):
 
 
 def _solo_chat_body(payload, model):
-    messages = _solo_messages(payload)
+    messages = _solo_messages(payload, model=model)
     if not messages:
         raise ValueError("messages must not be empty")
     body = {
