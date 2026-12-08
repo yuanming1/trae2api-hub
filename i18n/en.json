@@ -600,6 +600,12 @@
     "请求": "Requests",
     "总 token": "Total tokens",
     "缓存": "Cache",
+    "今日请求": "Today's requests",
+    "今日 token": "Today's tokens",
+    "今日缓存": "Today's cache",
+    "今日 = 浏览器本地 0 点起；只统计成功的对话请求": "Today = since local midnight in your browser; successful chat requests only",
+    "token = 上游回报的 prompt + completion": "Tokens = prompt + completion as reported by upstream",
+    "缓存 = 上游回报的缓存命中输入 token（没回报缓存字段的请求不计）": "Cache = cache-hit input tokens reported by upstream (requests without a cache field are excluded)",
     "模式": "Mode",
     "耗时": "Latency",
     "首字": "First token",
@@ -1115,7 +1121,9 @@
     "系统制造商/型号：{0}": "System manufacturer/model: {0}",
     "处理器型号：{0}": "Processor: {0}",
     "本机运行在虚拟机中（{0}）": "Running in a VM ({0})",
-    "官方风控判定：是虚拟机（评分 {0}，类型码 {1}）": "Upstream risk verdict: VM (score {0}, type {1})"
+    "官方风控判定：是虚拟机（评分 {0}，类型码 {1}）": "Upstream risk verdict: VM (score {0}, type {1})",
+    "{0}：今日 {1}，累计 {2}": "{0}: today {1}, total {2}",
+    "累计 {0}": "Total {0}"
   },
   "fragments": {
     "不限量": "Unlimited",

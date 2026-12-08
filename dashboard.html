@@ -3519,6 +3519,12 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
 .account-quota-detail{color:var(--dim);font-size:10px;line-height:1.6;margin-top:4px;overflow-wrap:anywhere}
 .account-quota-footer{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:5px}
 .account-quota-footer .delta-chip{font-size:10px}
+/* 账号表用量三列：主数字 = 今日，副行 = 累计（紧凑写法） */
+.acct-usage{white-space:nowrap;font-variant-numeric:tabular-nums}
+.acct-usage-main{font-weight:550;line-height:1.25}
+.acct-usage-main.is-zero,.acct-usage-sub{color:var(--dim)}
+.acct-usage-main.is-zero{font-weight:400}
+.acct-usage-sub{font-size:10px;line-height:1.35}
 </style>
 </head>
 <body>
@@ -4845,9 +4851,9 @@ async function adminRenderOverview(){
   const list=window.ACCOUNTS||[];
   const n=v=>v==null?'—':fmt(v);
   const totalTokens=u=>u.total_tokens??u.tokens;
-  const max=Math.max(1,...list.map(a=>Number(totalTokens(USAGE_BY_ACCOUNT[a.uid]||{}))||0));
+  const max=Math.max(1,...list.map(a=>Number(totalTokens(usageFor(a, USAGE_BY_ACCOUNT)))||0));
   box.innerHTML=list.length?'<table><thead><tr><th>账号 / 分组</th><th>状态</th><th>剩余积分</th><th>累计请求</th><th>累计 Token</th><th style="width:24%">Token 相对占比</th></tr></thead><tbody>'+list.map(a=>{
-    const u=USAGE_BY_ACCOUNT[a.uid]||{},v=totalTokens(u);const state=!a.enabled?'停用':a.inCooldown?'冷却':a.expiresIn==='expired'?'过期':a.lastError?'有错误记录':'已启用';
+    const u=usageFor(a, USAGE_BY_ACCOUNT),v=totalTokens(u);const state=!a.enabled?'停用':a.inCooldown?'冷却':a.expiresIn==='expired'?'过期':a.lastError?'有错误记录':'已启用';
     return '<tr><td><b>'+esc(a.nickname||a.uid)+'</b><div class="hint" style="margin:0">'+esc(a.group||'未分组')+' · '+esc(a.realm||'intl')+'</div></td><td>'+esc(state)+'</td><td>'+n(a.credits&&a.credits.remain)+'</td><td>'+n(u.requests)+'</td><td>'+n(v)+'</td><td><span class="bar-fill" style="width:'+(v==null?0:Math.max(0,Number(v)/max*100))+'%;min-width:0"></span></td></tr>';
   }).join('')+'</tbody></table>':'<div class="stat-empty">尚无账号。添加或导入账号后显示真实横向对比。</div>';
   const enabled=list.filter(a=>a.enabled), cooldown=list.filter(a=>a.inCooldown), errors=list.filter(a=>a.lastError), unknown=list.filter(a=>!a.credits);
@@ -7492,7 +7498,12 @@ function toast(msg, kind){
 }
 
 /* ------------------------------- accounts ------------------------------- */
-var USAGE_BY_ACCOUNT = {};
+// 累计用量（/usage/by-account 不带窗口）；今日窗口另存一份，见 loadAccounts。
+// 两张都是 {byHash, byTail} 索引，联接口径见 indexUsageByAccount()。
+var USAGE_BY_ACCOUNT = { byHash: {}, byTail: {} };
+// 今日窗口：null = 还没取到（接口失败 / 旧后端不认 custom 窗口），
+// 单元格显示「—」而不是把「不知道」伪装成 0。
+var USAGE_TODAY_BY_ACCOUNT = null;
 
 // 账号行护栏状态四态（.team/_gap/03-candidate-deep-dive.md §3.4 / R2）：
 //   未启用 = 所有阈值 ≤ 0；未知 = 阈值 > 0 但计数为 null（fail-open 放行中）；
@@ -7645,6 +7656,66 @@ function accountCreditMain(cred){
   }
   return html + '</div>';
 }
+/* ---- 账号用量三列：今日请求 / 今日 token / 今日缓存 ------------------------
+ * 联接口径：/accounts 只给脱敏 uid（…后4位）+ uidHash，而 /usage/by-account 的
+ * account 是完整 uid —— 以前拿 a.uid 去查永远对不上，三列恒为 0。现在统一按
+ * uidHash（与 Account.public() 同一个不可逆摘要）联接；行里没有 uidHash 的旧后端
+ * 退回按尾号 4 位匹配。 */
+function indexUsageByAccount(list){
+  const byHash = {}, byTail = {};
+  (list || []).forEach(row => {
+    if(!row || typeof row !== 'object') return;
+    if(row.uidHash){ byHash[row.uidHash] = row; return; }
+    const id = String(row.account || '');
+    if(id && id !== '(unattributed)' && id.length >= 4) byTail[id.slice(-4)] = row;
+  });
+  return { byHash: byHash, byTail: byTail };
+}
+function usageFor(a, idx){
+  if(!a || !idx) return {};
+  return (a.uidHash && idx.byHash[a.uidHash])
+      || (a.uidTail && idx.byTail[a.uidTail]) || {};
+}
+// 「今天」跟着看页面的人走：把浏览器本地 0 点换算成 epoch 秒交给后端过滤，
+// 服务器时区与浏览器不一致时，今日口径仍是浏览器里的这一天。
+function localMidnightEpoch(){
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  return Math.floor(d.getTime() / 1000);
+}
+// 副行的累计数用紧凑写法（95.7M / 145K），免得把这一列撑开。
+// 先按 3 位有效数字取整再选单位：999,950,000 进位后是 1B，不会出现 1,000M。
+// K 档从 1 万起用（[阈值, 除数, 后缀]）：9,999 还写成带千分位的整数。
+function fmtUsageCompact(n){
+  const v = Number(n) || 0;
+  if(v < 1e4) return v.toLocaleString('en-US');
+  const r = Number(v.toPrecision(3));
+  const units = [[1e9, 1e9, 'B'], [1e6, 1e6, 'M'], [1e4, 1e3, 'K']];
+  for(const unit of units){
+    if(r >= unit[0]) return (Math.round(r / unit[1] * 10) / 10).toLocaleString('en-US') + unit[2];
+  }
+  return v.toLocaleString('en-US');
+}
+var USAGE_COLUMN_NOTE = {
+  requests: '今日 = 浏览器本地 0 点起；只统计成功的对话请求',
+  total_tokens: 'token = 上游回报的 prompt + completion',
+  cached_tokens: '缓存 = 上游回报的缓存命中输入 token（没回报缓存字段的请求不计）'
+};
+// 用量单元格：主数字 = 今日，副行 = 累计。今日窗口没取到时主数字显示「—」。
+function usageCell(a, field, label){
+  const all = Number(usageFor(a, USAGE_BY_ACCOUNT)[field] || 0);
+  const today = USAGE_TODAY_BY_ACCOUNT
+    ? Number(usageFor(a, USAGE_TODAY_BY_ACCOUNT)[field] || 0) : null;
+  // 标题第一行写成「标签：今日 X，累计 Y」：i18n 里有通配的「{0} · {1}」模板，
+  // 用「 · 」分隔会被它先截走、只翻半句。
+  const title = label + '：今日 ' + (today === null ? '—' : fmt(today))
+    + '，累计 ' + fmt(all) + '\n' + (USAGE_COLUMN_NOTE[field] || '');
+  return '<td class="acct-usage" style="text-align:right" title="' + esc(title) + '">'
+    + '<div class="acct-usage-main' + (today === 0 ? ' is-zero' : '') + '">'
+    + (today === null ? '—' : fmt(today)) + '</div>'
+    + '<div class="acct-usage-sub">累计 ' + fmtUsageCompact(all) + '</div>'
+    + '</td>';
+}
 function accountRow(a){
   const realmBadge = a.realm === 'cn'
     ? '<span class="realm-badge-cn">国内版</span>'
@@ -7655,7 +7726,6 @@ function accountRow(a){
   const uidAttr = esc(String(a.uid || '').replace(/[^\w.@-]/g, ''));
   const accountRefAttr = esc(a.uidHash || a.uid || '');
   const nameAttr = esc(String(a.nickname || '').replace(/["'\\<>]/g, ''));
-  const usage = USAGE_BY_ACCOUNT[a.uid] || {};
   const _ckOff = !a.enabled && a.realm === 'cn'
     ? '<label class="ck-when-off" title="停用推理后仍参与每日签到">'
       + '<input type="checkbox" ' + (a.checkinWhenDisabled ? 'checked' : '')
@@ -7732,9 +7802,9 @@ function accountRow(a){
     + '<td style="text-align:center;white-space:nowrap">' + accountGuardBadge(a) + '</td>'
     + '<td class="account-credit-cell" style="text-align:left">' + credText + compLine
     +   '<div class="account-quota-footer">' + freshLine + creditsDeltaChip(a) + '</div></td>'
-    + '<td style="text-align:right">' + fmt(usage.requests) + '</td>'
-    + '<td style="text-align:right">' + fmt(usage.total_tokens) + '</td>'
-    + '<td style="text-align:right">' + fmt(usage.cached_tokens) + '</td>'
+    + usageCell(a, 'requests', '请求')
+    + usageCell(a, 'total_tokens', 'token')
+    + usageCell(a, 'cached_tokens', '缓存')
     + '<td style="text-align:center;white-space:nowrap;vertical-align:middle">'
     + '<div style="display:flex;flex-direction:column;gap:5px;align-items:center;justify-content:center">'
     +   '<div style="display:flex;gap:4px;justify-content:center">'
@@ -7836,7 +7906,8 @@ function accountQuota(cred){
 }
 
 function acctSortValue(a, key){
-  const usage = USAGE_BY_ACCOUNT[a.uid] || {};
+  // 用量三列按单元格显示的口径排：今日；今日窗口没取到时退回累计。
+  const usage = usageFor(a, USAGE_TODAY_BY_ACCOUNT || USAGE_BY_ACCOUNT);
   switch(key){
     case "realm":    return a.realm === "cn" ? 0 : 1;
     case "name":     return String(a.nickname || a.uid || "").trim();
@@ -7938,9 +8009,9 @@ function renderAccounts(){
     + '<th style="text-align:center;width:96px">护栏</th>'
     + sortTh("credits", "积分", "text-align:left;width:120px",
              "点击按剩余额度排序；Shift+点击按已用额度。取额度失败的账号始终沉底")
-    + sortTh("requests", "请求", "text-align:right;width:70px")
-    + sortTh("tokens", "总 token", "text-align:right;width:88px")
-    + sortTh("cached", "缓存", "text-align:right;width:80px")
+    + sortTh("requests", "今日请求", "text-align:right;width:76px")
+    + sortTh("tokens", "今日 token", "text-align:right;width:96px")
+    + sortTh("cached", "今日缓存", "text-align:right;width:88px")
     + '<th style="text-align:center;width:150px">操作</th>'
     + '</tr></thead><tbody>' + list.map(accountRow).join('') + '</tbody></table></div>'
     + '<div class="legend"><span>多个账号按会话粘性 + 轮询使用；某个账号被上游拒绝时自动切到下一个'
@@ -7949,10 +8020,17 @@ function renderAccounts(){
 
 async function loadAccounts(){
   try{
-    const [acct, byAcct] = await Promise.all([getJSON('/accounts?realm=all'), getJSON('/usage/by-account')]);
+    // 今日窗口按浏览器本地 0 点算（localMidnightEpoch），与服务器时区无关；
+    // 这一个请求失败不影响账号表其余部分（主数字显示「—」）。
+    const [acct, byAcct, byAcctToday] = await Promise.all([
+      getJSON('/accounts?realm=all'),
+      getJSON('/usage/by-account'),
+      getJSON('/usage/by-account?range=custom&since=' + localMidnightEpoch())
+        .catch(() => null)
+    ]);
     window.ACCOUNTS = acct.accounts || [];
-    USAGE_BY_ACCOUNT = {};
-    (byAcct.accounts || []).forEach(a => { USAGE_BY_ACCOUNT[a.account] = a; });
+    USAGE_BY_ACCOUNT = indexUsageByAccount(byAcct.accounts);
+    USAGE_TODAY_BY_ACCOUNT = byAcctToday ? indexUsageByAccount(byAcctToday.accounts) : null;
     adminSyncGroups();
     renderAccounts();
     adminRenderOverview();

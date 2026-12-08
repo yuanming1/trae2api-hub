@@ -2008,6 +2008,11 @@ def _usage_by_account_uncached(since=None, until=None):
     out = sorted(buckets.values(), key=lambda b: -b["total_tokens"])
     for item in out:
         item["models"] = sorted(item["models"].items(), key=lambda kv: -kv[1])[:5]
+        # 面板账号表的联接键：/accounts 只给脱敏 uid（…后4位），这张表的 account
+        # 是完整 uid，看板拿前者查后者永远对不上（请求 / token / 缓存三列恒为 0）。
+        # 补一个与 Account.public() 同口径的 uidHash（不可逆摘要），account 保持不变。
+        if item["account"] != "(unattributed)":
+            item["uidHash"] = trae_accounts.uid_digest(item["account"])
     return out
 
 
@@ -6484,6 +6489,13 @@ def _solo_token_usage(event):
     if event.get("reasoning_tokens") is not None:
         usage["completion_tokens_details"] = {
             "reasoning_tokens": _usage_int(event["reasoning_tokens"])}
+    # SOLO 的 usage 帧带 Anthropic 口径的缓存字段（实测 2026-12-06，glm-5.3-flash：
+    # cache_read_input_tokens / cache_creation_input_tokens 每帧都在）。以前在这里
+    # 被丢掉，记账行 cached_tokens 恒为 0、cached_reported 恒为 False；原样带出后
+    # usage_fields() 才能记到真实命中。上游没给的字段不凭空补。
+    for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+        if event.get(key) is not None:
+            usage[key] = _usage_int(event[key])
     return usage
 
 

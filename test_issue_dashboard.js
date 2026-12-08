@@ -390,10 +390,14 @@ check('临期派发：限额字段、offNote 与可见徽标', () => {
 });
 
 test('编辑分组和单账号刷新使用同尾号账号各自的操作标识', async () => {
+  // accountRow 的用量三列走同一段联接/渲染辅助函数（usageCell 等），一起切出来
+  const usageSource = extract('/* ---- 账号用量三列', 'function accountRow(a){');
   const rowSource = extract('function accountRow(a){', '// issue #69：账号备注');
-  const row = new Function('esc', 'USAGE_BY_ACCOUNT', 'teamBadge', 'checkinBadge',
-    'accountGuardBadge', 'creditsDeltaChip', 'fmt', rowSource + '\nreturn accountRow;'
-  )(s => String(s ?? ''), {}, () => '', () => '', () => '', () => '', n => n ?? 0);
+  const row = new Function('esc', 'USAGE_BY_ACCOUNT', 'USAGE_TODAY_BY_ACCOUNT', 'teamBadge', 'checkinBadge',
+    'accountGuardBadge', 'creditsDeltaChip', 'fmt', 'modelCooldownBadges',
+    usageSource + '\n' + rowSource + '\nreturn accountRow;'
+  )(s => String(s ?? ''), { byHash: {}, byTail: {} }, null, () => '', () => '', () => '', () => '', n => n ?? 0,
+    () => '');
   const first = { uid: '…8560', uidHash: '0123456789abcdef', group: '', enabled: true };
   const second = { ...first, uidHash: 'fedcba9876543210', group: '原分组' };
   const markup = row(second);
@@ -457,6 +461,80 @@ test('编辑分组和单账号刷新使用同尾号账号各自的操作标识',
     ['/accounts/refresh', { uid: second.uidHash }]
   ]);
   assert.ok(messages.some(([message, kind]) => message === 'token 未进入刷新窗口' && kind === 'warn'));
+});
+
+test('账号表用量三列：按 uidHash 联接，主数字为今日、副行为累计', () => {
+  const usageSource = extract('/* ---- 账号用量三列', 'function accountRow(a){');
+  const sortSource = extract('function acctSortValue(a, key){', 'function sortAccountList(list){');
+  const build = (all, today) => new Function(
+    'esc', 'fmt', 'USAGE_BY_ACCOUNT', 'USAGE_TODAY_BY_ACCOUNT',
+    usageSource + '\n' + sortSource +
+      '\nreturn { indexUsageByAccount, usageFor, usageCell, localMidnightEpoch, fmtUsageCompact, acctSortValue };'
+  )(s => String(s ?? ''), n => (n ?? 0).toLocaleString('en-US'), all, today);
+
+  // /accounts 给的是脱敏 uid（…0001）+ uidHash；/usage/by-account 给完整 uid + uidHash
+  const account = { uid: '…0001', uidTail: '0001', uidHash: 'eb1c9c64d64dc64d' };
+  const all = build({ byHash: {}, byTail: {} }, null).indexUsageByAccount([
+    { account: '1000000000000001', uidHash: 'eb1c9c64d64dc64d', requests: 90, total_tokens: 11445663, cached_tokens: 0 },
+    { account: '2000000000000002', uidHash: 'f091044a044a044a', requests: 475, total_tokens: 24455653, cached_tokens: 4096 },
+    { account: '(unattributed)', requests: 561, total_tokens: 0, cached_tokens: 0 }
+  ]);
+  const fresh = build(all, null);
+  assert.strictEqual(fresh.usageFor(account, all).requests, 90);
+  // 同尾号的另一行不能靠 uidTail 抢先命中：有 uidHash 时只认 uidHash
+  assert.strictEqual(fresh.usageFor({ uid: '…0002', uidTail: '0002', uidHash: 'ffffffffffffffff' }, all).requests, undefined);
+  assert.strictEqual(fresh.usageFor({}, all).requests, undefined);
+  // 行里没有 uidHash（旧后端）才退回尾号匹配
+  const legacy = fresh.indexUsageByAccount([{ account: '300000000000003', requests: 706 }]);
+  assert.strictEqual(fresh.usageFor({ uid: '…0003', uidTail: '0003' }, legacy).requests, 706);
+
+  const today = build(all, fresh.indexUsageByAccount([
+    { account: '1000000000000001', uidHash: 'eb1c9c64d64dc64d', requests: 1, total_tokens: 2693, cached_tokens: 0 },
+    { account: '2000000000000002', uidHash: 'f091044a044a044a', requests: 2, total_tokens: 33030, cached_tokens: 1024 }
+  ]));
+  const served = today.usageCell(account, 'requests', '请求');
+  assert.match(served, /title="请求：今日 1，累计 90\n/);
+  assert.match(served, /<div class="acct-usage-main">1<\/div>/);
+  assert.match(served, /<div class="acct-usage-sub">累计 90<\/div>/);
+  // 今日没有流量：主数字是 0（弱化显示），不是空白也不是「—」
+  const idle = { uid: '…0004', uidTail: '0004', uidHash: '3ff5f593f593f593' };
+  const idleCell = today.usageCell(idle, 'total_tokens', 'token');
+  assert.match(idleCell, /<div class="acct-usage-main is-zero">0<\/div>/);
+  assert.match(idleCell, /<div class="acct-usage-sub">累计 0<\/div>/);
+  // 今日窗口没取到（接口失败 / 旧后端）：显示「—」，不把「不知道」伪装成 0
+  const unknown = fresh.usageCell(account, 'cached_tokens', '缓存');
+  assert.match(unknown, /<div class="acct-usage-main">—<\/div>/);
+  assert.doesNotMatch(unknown, /is-zero/);
+  assert.match(unknown, /title="缓存：今日 —，累计 0\n/);
+
+  // 累计副行的紧凑写法：3 位有效数字，进位后换单位
+  assert.strictEqual(fresh.fmtUsageCompact(11445663), '11.4M');
+  assert.strictEqual(fresh.fmtUsageCompact(144567), '145K');
+  assert.strictEqual(fresh.fmtUsageCompact(13500), '13.5K');
+  assert.strictEqual(fresh.fmtUsageCompact(9999), '9,999');
+  assert.strictEqual(fresh.fmtUsageCompact(10000), '10K');
+  assert.strictEqual(fresh.fmtUsageCompact(1350), '1,350');
+  assert.strictEqual(fresh.fmtUsageCompact(999950000), '1B');
+  assert.strictEqual(fresh.fmtUsageCompact(0), '0');
+
+  // 「今天」= 浏览器本地 0 点（epoch 秒），与服务器时区无关
+  const midnight = new Date(fresh.localMidnightEpoch() * 1000);
+  assert.strictEqual(midnight.getHours(), 0);
+  assert.strictEqual(midnight.getMinutes(), 0);
+  assert.ok(Date.now() - midnight.getTime() < 86400 * 1000);
+
+  // 表头排序口径与单元格一致：今日；今日窗口没有时退回累计
+  assert.strictEqual(today.acctSortValue(account, 'requests'), 1);
+  assert.strictEqual(today.acctSortValue(account, 'tokens'), 2693);
+  assert.strictEqual(fresh.acctSortValue(account, 'requests'), 90);
+  assert.strictEqual(fresh.acctSortValue(account, 'cached'), 0);
+
+  assert.match(html, /sortTh\("requests", "今日请求"/);
+  assert.match(html, /sortTh\("tokens", "今日 token"/);
+  assert.match(html, /sortTh\("cached", "今日缓存"/);
+  assert.match(html, /getJSON\('\/usage\/by-account\?range=custom&since=' \+ localMidnightEpoch\(\)\)/);
+  // 回归护栏：脱敏 uid 不能再当作用量表的键（那正是三列恒为 0 的原因）
+  assert.doesNotMatch(html, /USAGE_BY_ACCOUNT\[a\.uid\]/);
 });
 
 test('额度构成按北京时间汇总最近到期日的剩余积分', () => {

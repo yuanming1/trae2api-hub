@@ -434,6 +434,81 @@ check("10 record_error 未知关键字仍报错（不静默吞）", isinstance(_
 P.is_model_banned = _orig_banned
 P._open_agent_solo_chat = _orig_solo
 
+# ---------------------------------------------------------------------------
+# 11) 账号表用量三列（请求 / token / 缓存）：
+#     · /usage/by-account 行带与 Account.public() 同口径的 uidHash —— /accounts 只给
+#       脱敏 uid（…后4位），看板拿它查完整 uid 永远对不上，三列恒为 0；
+#     · SOLO usage 帧里的缓存字段不再被丢掉（以前 cached_tokens 恒为 0）。
+# ---------------------------------------------------------------------------
+import trae_accounts as A
+
+reset()
+solo_usage = P._solo_token_usage({
+    "prompt_tokens": 5148, "completion_tokens": 3, "total_tokens": 5151,
+    "reasoning_tokens": 1, "cache_read_input_tokens": 4096,
+    "cache_creation_input_tokens": 0,
+})
+check("11 SOLO usage 帧 cache_read 透传",
+      solo_usage.get("cache_read_input_tokens") == 4096, solo_usage)
+check("11 SOLO usage 帧 cache_creation 透传（已知 0 也带出）",
+      solo_usage.get("cache_creation_input_tokens") == 0, solo_usage)
+check("11 SOLO 原有三个 token 字段不变",
+      (solo_usage.get("prompt_tokens"), solo_usage.get("completion_tokens"),
+       solo_usage.get("total_tokens")) == (5148, 3, 5151), solo_usage)
+check("11 上游没带缓存字段时不凭空补",
+      "cache_read_input_tokens" not in P._solo_token_usage({"prompt_tokens": 1})
+      and "cache_creation_input_tokens" not in P._solo_token_usage({"prompt_tokens": 1}),
+      None)
+openai_usage = P.trae_usage_to_openai(solo_usage)
+check("11 归一成 OpenAI usage 后 cached_tokens=4096",
+      openai_usage["prompt_tokens_details"]["cached_tokens"] == 4096, openai_usage)
+fields, meta = P.usage_fields(openai_usage)
+check("11 cached_reported=True 且 cached_tokens=4096",
+      meta["cached_reported"] is True and fields["cached_tokens"] == 4096,
+      (fields, meta))
+P.record_usage("glm-5.3-flash", openai_usage, stream=True, elapsed_ms=900, account="1001")
+r = rows()
+check("11 记账行 cached_tokens=4096",
+      bool(r) and r[0]["cached_tokens"] == 4096, r[:1])
+check("11 记账行 cached_reported=True / cache_hit_pct=79.6",
+      bool(r) and r[0]["cached_reported"] is True and r[0].get("cache_hit_pct") == 79.6,
+      r[:1])
+
+P.record_usage("m2", {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+               account="2002")
+P.record_usage("m-anon", {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+P.record_error("m-err", 502, "boom", account="1001")
+with P._byacct_lock:
+    P._byacct_cache.clear()
+acct_rows = P.usage_by_account(ttl=0)
+by = {row["account"]: row for row in acct_rows}
+check("11 by-account 行带 uidHash（与 uid_digest 同口径）",
+      by.get("1001", {}).get("uidHash") == A.uid_digest("1001"), by.get("1001"))
+check("11 by-account 每个账号行都有 uidHash",
+      all(row.get("uidHash") == A.uid_digest(row["account"])
+          for row in acct_rows if row["account"] != "(unattributed)"), acct_rows)
+check("11 by-account error 行不计入 requests/tokens",
+      by.get("1001", {}).get("requests") == 1
+      and by.get("1001", {}).get("total_tokens") == 5151
+      and by.get("2002", {}).get("requests") == 1, by)
+# 联接契约：看板拿 Account.public()["uidHash"] 查 by-account 行，两边必须是同一个值
+pub = A.Account({"uid": "1001", "realm": "cn", "token": "x" * 8}).public()
+check("11 public().uid 是脱敏 uid，不能当 by-account 的键",
+      pub["uid"] == A.mask_uid("1001") and pub["uid"] != "1001", pub["uid"])
+check("11 public().uidHash == by-account 行的 uidHash",
+      pub["uidHash"] == by["1001"]["uidHash"], (pub["uidHash"], by["1001"]))
+# 今日窗口：面板用 range=custom&since=<本地 0 点> 取「今天」
+since = P._local_midnight()
+today_rows = P.usage_by_account(ttl=0, range="custom", since=time.time() + 60)
+check("11 custom 窗口起点在未来 -> 空", today_rows == [], today_rows)
+today_rows = P.usage_by_account(ttl=0, range="custom", since=since - 60)
+check("11 custom 窗口覆盖刚才的记账行",
+      {row["account"] for row in today_rows} == {"1001", "2002", "(unattributed)"},
+      today_rows)
+check("11 未归属的行归到 (unattributed) 且没有 uidHash",
+      by.get("(unattributed)", {}).get("requests") == 1
+      and "uidHash" not in by.get("(unattributed)", {}), by.get("(unattributed)"))
+
 print("")
 print("CHECKS=%d FAILS=%d" % (CHECKS[0], len(FAILS)))
 if FAILS:
