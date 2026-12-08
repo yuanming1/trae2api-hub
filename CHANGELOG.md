@@ -24,6 +24,15 @@
 - 上游按模型限额 Trae `3004`（`REQUEST_LIMIT`，及同族的 `4007` / `4009` / `4021`）此前不在错误码表里，被兜底映射成 **502 `upstream_error`** 并只给账号 15 秒冷却：KR 实测唯一的国际版账号对 `Seed-2.1-Turbo` 连续 26 小时失败 23 次，每次白等约 123 秒后才报错，期间同模型的国内账号积分充足却没被用到。现在映射为 **429**，新增 `ProviderRateLimit`：只冷却命中账号的该模型（`Account.cool_model_limit`，其它模型照常可用），本次请求自动换同区其它账号；模型规则不限区（自动双区）时本区该模型全部冷却后换另一个区（`open_upstream_any_realm` + `Handler._routing_fallbacks`，仅对模型限额生效，4008 / 风控 / 瞬时故障保持单区语义）；全池冷却才返回 429，`type: rate_limit_error`、`code` 为命中的业务码（后续请求的短路 429 也报 3004 而不是 4008），`Retry-After` 取池内最短冷却。同一账号同一模型每次**冷却结束后再次命中**时冷却递进 **2h → 6h → 24h**——冷却还没结束时又收到限额只可能是并发里已在途的请求，算同一次事故，不升级、只把冷却从这一刻重新计时（否则首个事故的几个并发请求会把它直接顶到 6h/24h）；计数与业务码落盘到 `model_limit_strikes`，重启不清零；上次冷却结束 1 小时未再命中视为恢复。`/v1/messages` 流式补上与 chat / responses 一致的开流前重开（此前任何信封错误都直接发 error 事件），重开后不重复发送 `message_start`。SOLO 通道（`/v1/agent/chat`、国内 SOLO 模型）命中这些码同样按模型冷却并回 429，但不在本次请求内换号。普通 HTTP 429（无业务码）保持原有的账号级 60 秒冷却不变。
 - 「API 等价花费」卡片此前恒为 **$0.0000 · 全部模型已定价**：记账调用的 `trae_pricing.compute_row` 并不存在，`AttributeError` 被 `except Exception` 静默吞掉，每一行都落成 `priced=False` / 花费 0；`/pricing` 返回的 `{prices, overrides}` 与面板读的 `table` / `unpriced` 对不上，「没有未定价模型」其实是「接口没说」；`pricing/trae_pricing.json` 快照运行时没有任何代码读它。现在 `compute_row` 落地并接上快照；`/usage`、`/usage/daily` 与用量分析三处统计统一走 `_row_cost`——写侧已计价的行取落盘值，功能上线前的旧行与当时未计价的行按当前价表现算，历史用量不再是 0；`/pricing` 返回实际用过的模型里哪些有价、哪些没有；面板在 `/pricing` 不可用或网关未重启到新版本时显示「参考价表暂不可用」而不是「全部模型已定价」；计价异常只告警一次、行照常落盘。旧实现的「`glm-` 前缀继承」会把 GLM-5.3-FlashX 套成 GLM-5.3 的整价，改为只认精确的目录名 / 显示名 / 别名，找不到就不计价。
 
+### 合并上游 v1.9.0
+
+- 保留本仓库的 SOLO 路由口径：`SOLO_AGENT_MODELS` 里的全部模型在 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 三个入口都走 SOLO 通道（上游只放行两个仅 SOLO 模型）。规则或 Key 把请求绑定到国际区时不强制进 CN SOLO 处理器——`Seed-2.1-Turbo` 在国际区是 Dola 模型，走 raw 传输；`/v1/responses` 的模型预检只在请求确实走 CN SOLO 时才带上 CN 别名。
+- 同一请求只做一次区服决策：`do_POST` 已经决策过（高级规则下含一次随机选区），`_handle_agent_solo` 复用该结果，不再第二次随机。
+- SOLO 通道的所有上游终态都保留业务码：`4008` 回 429，`4015` / `4019` 风控回 403，不再压成 502。记录终态只是簿记，账号对象没有冷却接口时跳过冷却，终态本身照常返回。
+- SOLO 流在没有 `finish_reason` 也没有 `[DONE]` 就断开时按 502 处理，不再当成正常结束；用量帧里的 token 字段畸形时按「未上报」记（响应里不带 `usage`），不再伪造成 0。
+- SOLO 图片限额改为服务端配置（上游）：`TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES`，默认单图 5 MiB、整次请求 10 MiB，超限文案区分单图与累计；不识图模型的占位文本、非 `user` 消息带图挪进后续 `user` 消息（本仓库）保持不变。
+- `/v1/responses` 的 SOLO 请求不参与自动换区（SOLO 是 CN 专用传输），其余模型规则不变。
+
 ### 验证
 
 - `test_issue_scheduling.py` 新增 `RandomCheckinScheduleTests`（16 例）：时刻按比例落在窗口内、跨重启不重掷、到点只跑一次、当天错过补跑、跨日不补、维护巡检时刻前不抢跑 / 失败后兜底重试、签到周期不动维护窗口、两者同时到点先巡检、环境变量与 `configure` 调窗口、v3 旧状态自动升级 v4。旧抖动测试把随机窗口挪到 23:00~24:00 隔离。整套在 `TZ=UTC0 / KST-9 / EST5 / NST-3:30` 下通过（签到日界按北京时间，与机器时区无关）。
@@ -36,6 +45,26 @@
 - `test_issue_scheduling.py` 新增 `ConfigurePayloadTests`（4 例）：合法三字段生效并落盘、只改一端沿用与固定时刻、11 种非法值逐个返回错误且窗口 / 节流 / 状态文件字节不变、空 payload 不借 `configure()` 重掷维护抖动。`test_issue_http.py` 新增 [10]（19 项）：真实 Handler 上 `POST /scheduler/config` 的 503 / 401 不落盘 / 五类 400 / 生效 + `GET /scheduler` 回读 + `scheduler.json` 落盘 / 只改一端 / 固定时刻 / 空 payload。`test_issue_dashboard.js` 新增三例：圆环 / cron 标识符已清空、编辑器回填与 `_schedDirty` 守卫、`saveSchedule` 前端拦截 + 请求体 + 回读 + 400 透出。
 - `test_issue_risk.py` 新增 6 例：`3004` 在 chat / responses / messages × 流式 / 非流式 × HTTP 429 / SSE 信封 12 种组合下只冷却命中账号的该模型并换号成功（会话绑定保留，Anthropic 流式重开后 `message_start` 不重复）；两账号都命中后 12 种组合回 429 + `Retry-After: 7200`，且下一次请求不打上游、仍报 `3004`；换号途中真遇 `4008` 仍按 4008 终态；冷却 2h → 6h → 24h 递进、落盘重载不清零、恢复后回到 2h；`open_upstream_any_realm` 只对模型限额换区、全区不可用时抛最初那条并取最短等待。`test_issue_solo_groups.py` 新增自动双区规则下 `intl` 限额后换 `cn`、冷却后后续请求只剩 `cn`、显式限区规则不换区三段回归。
 - 新增 `test_issue_pricing.py`（27 例）并纳入 CI：快照键大小写不敏感、显示名经目录别名命中（FlashX 不再套 GLM-5.3 整价）、`cn:` / `intl:` 前缀与 `-solo` 后缀、未知模型不猜价、坏快照条目跳过、覆盖表优先且能给未知模型定价、覆盖表改动即时生效、静态表只做精确匹配、近似条目保留 note；缓存命中 / 未命中拆分、cached 不超过 prompt、阶梯价按 `min_prompt_tokens` 生效、脏 token 值不抛异常、`price_for` / `cost_of` 契约不变；读侧已计价行取落盘值、旧行现算、后补覆盖表计入历史；`table()` 两种口径。网关接线：`record_usage` 落盘 `priced` / `cost_usd` / `cost_cny` / `price_or_id`、计价异常只告警一次且行照常落盘、`/usage` 快照回填旧行、用量分析与 `/usage/daily` 同口径、`/pricing` 只列实际用过的模型。`test_issue_dashboard.js` 新增等价花费卡片回归：金额、未定价清单进 tooltip、进度条按已定价占比、旧网关响应显示「参考价表暂不可用」。
+
+
+## [1.9.0] - 2026-12-07
+
+### 新增
+
+- #21：`/v1/responses` 将国内 SOLO 模型路由到 SOLO 上游，替代会返回 4023 的 IDE raw 通道。支持 JSON 与流式 SSE、函数工具与自由格式工具，工具结果可用原 `call_id` 回传；多轮历史放在 `input` 中，`previous_response_id` 明确返回 400。
+- SOLO 流式响应先发送首个文本分片；工具参数完整聚合并通过 JSON 校验后才下发，截断或非法参数以失败终态结束，不产生可执行的空调用。
+
+### 修复
+
+- SOLO 图片限额改为服务端配置：默认单图 5 MiB、整次请求 10 MiB（按 Base64 解码后字节计），可通过 `TRAE_SOLO_MAX_IMAGE_BYTES` / `TRAE_SOLO_MAX_TOTAL_IMAGE_BYTES` 调整；错误信息区分单图与累计超限，Compose 默认透传这两个变量。
+- SOLO Chat 与 `/v1/responses` 统一执行 CN 区服绑定：绑定国际出口的 Key 调用任何 SOLO 模型都会返回 400，不再静默走 CN 传输。上游 `4008` / `4015` / `4019` 保留业务码，分别返回 429 与 403，而非笼统 502。
+- 上游用量的畸形字段不再中断 SOLO 流：按缺失记账，正文与终态事件照常完成。
+- 启动端口探测只把本网关的 `/health` 认作已有实例。此前同机其它反代（如 wb-proxy）也带 `accounts` 字段，会被误报「已在运行」或导致绑定失败退出 1；现在明确报告占用端口的程序并给出排查命令。
+- Windows 启动器显示并回传真实退出码，附带 `faulthandler`；控制台关闭/注销/关机与 Ctrl+C 会记录停止原因。
+
+### 验证
+
+- 本地完整回归、Python 3.11 / 3.13 / 3.14 CI 与 Node 面板回归通过。SOLO Responses 路由、工具回传、图片限额、端口探测均用本地 HTTP 与模拟上游验证；未用生产账号做端到端联调。
 
 ## [1.8.0] - 2026-12-05
 

@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -31,6 +32,24 @@ MESSAGES = [{"role": "user", "content": "hi"}]
 USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
 ACCOUNT = SimpleNamespace(realm="cn", uid="fixture-uid", token="fixture-token",
                           extra={"device_id": "fixture-device", "machine_id": "fixture-machine"})
+
+
+def wait_closed(response, timeout=2.0):
+    """Wait for the handler thread to close an upstream fixture response.
+
+    The handler closes the upstream right after the client body is written, so
+    a client that already read the last byte can observe `.closed` first. The
+    assertion stays strict (the upstream must always be closed); only the
+    observation is bounded instead of racing the server thread.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if response.closed:
+            return True
+        time.sleep(0.005)
+    return response.closed
+
+
 SUCCESS = (
     b'event:progress_notice\n'
     b'data:{"response":"fixture "}\n'
@@ -73,7 +92,7 @@ class _TransportFixture:
         self.assertEqual((body["function"], body["model"], body["config_name"]),
                          (function, key, key))
         self.assertTrue(body["stream"])
-        self.assertTrue(self.responses[-1].closed_event.wait(2))
+        self.assertTrue(wait_closed(self.responses[-1]))
 
 
 class SoloTransport(_TransportFixture, unittest.TestCase):
@@ -143,15 +162,29 @@ class SoloTransport(_TransportFixture, unittest.TestCase):
 class SoloHTTP(_TransportFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        # Upstream's fixture wires `self.raw` as the raw IDE transport and lets it answer a
+        # real 4008. The routing tests below only verify the routing decision, so they
+        # stop at this open_upstream recorder instead of the transport.
+        real_open = P.open_upstream
+        self._real_open = real_open
+        self.opener = mock.Mock(side_effect=lambda payload, **kw: real_open(payload, **kw))
+        opener = mock.patch.object(P, "open_upstream", self.opener)
+        self.addCleanup(opener.stop)
+        opener.start()
         directory = tempfile.TemporaryDirectory(prefix="solo-routing-")
         self.addCleanup(directory.cleanup)
         self.pool = mock.Mock()
         self.pool.pick.return_value = ACCOUNT
-        self.raw = mock.Mock(side_effect=RuntimeError("raw fixture intentionally stopped"))
+        account = P.trae_accounts.Account(vars(ACCOUNT), directory=directory.name)
+        self.pool.pick_for_session.side_effect = lambda **kw: None if kw["exclude"] else account
+        self.pool.accounts = [account]
+        self.pool.count_ready.return_value = 1
+        self.pool.guard.return_value = (True, "", "")
+        self.raw = mock.Mock(side_effect=P._trae_client.UpstreamError(4008, "raw fixture intentionally stopped"))
         self.qoder = mock.Mock(side_effect=AssertionError("unexpected Qoder route"))
         self.entry = {}
         config = mock.patch.multiple(P, POOL=self.pool, ACCOUNTS_DIR=directory.name,
-                                     open_upstream=self.raw, record_usage=mock.Mock(),
+                                     trae_open_chat=self.raw, record_usage=mock.Mock(),
                                      record_error=mock.Mock(), identify_key=lambda _: self.entry,
                                      auth_required=lambda: False)
         self.addCleanup(config.stop)
@@ -238,11 +271,17 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
             upstream.assert_not_called()
 
     def test_other_raw_chat_aliases_are_unchanged(self):
-        model = "glm-5.3-solo"
-        status, body = self.post("/v1/chat/completions", model)
-        self.assertEqual(status, 502, body)
-        self.raw.assert_called_once()
-        self.assertEqual(self.raw.call_args.args[0]["model"], model)
+        # glm-5.3 and each of its aliases are SOLO models on every entry point here (see
+        # test_glm_53_models_use_solo_across_protocols); only the unresolved "-solo"
+        # spelling of a model that is not agent-only stays on the raw transport.
+        for model in ("glm-5.3-solo",):
+            with self.subTest(model=model):
+                self.raw.reset_mock()
+                status, body = self.post("/v1/chat/completions", model)
+                self.assertEqual(status, 429, body)
+                self.raw.assert_called_once()
+                self.assertEqual(self.raw.call_args.args[2]["model_name"],
+                                 P.trae_catalog.resolve_upstream_key(model, realm="cn"))
         self.assertEqual(self.requests, [])
 
     def test_glm_53_models_use_solo_across_protocols(self):
@@ -283,30 +322,48 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
             raw.assert_not_called()
         self.assertEqual(len(self.requests), 30)
 
+    def test_responses_route_solo_models_and_return_provider_usage(self):
+        for path, alias, key, group in (("/v1/responses", "GLM-5.3", "glm-5.3", WORK),
+                                        ("/responses", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash", WORK),
+                                        ("/v1/responses", "Seed-Code-solo", SEED, AGENT)):
+            with self.subTest(model=alias):
+                status, body = self.post(path, alias, input="hi", instructions="Be concise.", max_output_tokens=16)
+                self.assertEqual(status, 200, body)
+                result = json.loads(body)
+                self.assertEqual((result["object"], result["model"], result["status"]), ("response", alias, "completed"))
+                self.assertEqual(result["output"][0]["content"][0]["text"], "fixture reply")
+                self.assertEqual(result["usage"]["total_tokens"], 5)
+                self.assert_request(key, group)
+                sent = json.loads(self.requests[-1].data)
+                self.assertEqual([m["role"] for m in sent["messages"]], ["system", "user"])
+                self.assertEqual(sent["max_tokens"], 16)
+
     def test_responses_and_anthropic_keep_raw_transport(self):
-        for path, payload in (("/v1/responses", {"input": "hi"}),
-                              ("/v1/messages", {"max_tokens": 32})):
+        # Models that are not SOLO models keep the raw transport on both entry points;
+        # SOLO models use the SOLO transport here as well (see the test above).
+        for path, model, payload in (("/v1/responses", "auto", {"input": "hi"}),
+                                     ("/v1/messages", "kimi-k2.6", {"max_tokens": 32})):
             with self.subTest(path=path):
                 self.raw.reset_mock()
-                status, body = self.post(path, SEED, **payload)
-                self.assertEqual(status, 502, body)
+                status, body = self.post(path, model, **payload)
+                self.assertEqual(status, 429, body)
                 self.raw.assert_called_once()
-                self.assertEqual(self.raw.call_args.args[0]["model"], SEED)
+                self.assertEqual(self.raw.call_args.args[2]["model_name"], P.trae_catalog.resolve_upstream_key(model, realm="cn"))
         self.assertEqual(self.requests, [])
 
     def test_seed_turbo_model_rule_locks_normal_apis_to_international_accounts(self):
         model = "Seed-2.1-Turbo"
         P.trae_routing.save_rules(P.ACCOUNTS_DIR, [{"model": model, "realm": "intl"}])
+        self.opener.side_effect = RuntimeError("opener fixture intentionally stopped")
         with mock.patch.multiple(P, CURRENT_REALM="cn", AUTO_REALM_ENABLED=False):
             for path, name, extra in (("/v1/chat/completions", model, {}),
                                       ("/v1/responses", "seed-2-1-turbo", {"input": "hi"}),
                                       ("/v1/messages", "Dola-Seed-2.0-Code", {"max_tokens": 32})):
                 with self.subTest(path=path):
-                    self.raw.reset_mock()
+                    self.opener.reset_mock()
                     status, body = self.post(path, name, **extra)
-                    self.assertEqual(status, 502, body)  # fixture stops before upstream I/O
-                    self.raw.assert_called_once()
-                    self.assertEqual(self.raw.call_args.kwargs["target_realm"], "intl")
+                    self.assertEqual(status, 502, body)  # opener fixture stops before account lookup
+                    self.assertEqual(self.opener.call_args.kwargs["target_realm"], "intl")
             self.raw.reset_mock()
             self.entry = {"id": "cn-key", "realm": "cn"}
             status, body = self.post("/v1/chat/completions", model)
@@ -327,6 +384,9 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         pool.accounts.extend((cn, intl))
         P.trae_routing.save_rules(P.ACCOUNTS_DIR, [{"model": model}])
         choose = mock.Mock(side_effect=lambda realms: realms[-1])
+        # routing only: a real account lookup would note the failed transport on the
+        # intl account and remove it from the eligible realms of the next request
+        self.opener.side_effect = RuntimeError("opener fixture intentionally stopped")
         paths = (("/v1/chat/completions", {}), ("/v1/responses", {"input": "hi"}),
                  ("/v1/messages", {"max_tokens": 32}))
         with mock.patch.multiple(P, POOL=pool, CURRENT_REALM="cn"), \
@@ -335,10 +395,12 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
                 choose.reset_mock()
                 self.raw.reset_mock()
                 status, body = self.post(path, model, **fields)
-                self.assertEqual(status, 502, body)  # fixture stops before upstream I/O
+                self.assertEqual(status, 502, body)  # opener fixture stops before account lookup
                 choose.assert_called_once_with(["cn", "intl"])
-                self.assertEqual(self.raw.call_args.kwargs["target_realm"], "intl")
+                self.assertEqual(self.opener.call_args.kwargs["target_realm"], "intl")
 
+            # back to the real opener: the requests from here on must reach the SOLO fixture
+            self.opener.side_effect = lambda payload, **kw: self._real_open(payload, **kw)
             preview = P.trae_routing.preview(P.ACCOUNTS_DIR, pool.accounts, model, fallback_realm="cn")
             self.assertEqual({a["realm"] for a in preview["eligible_accounts"]}, {"cn", "intl"})
             self.assertTrue(all("share" not in a for a in preview["eligible_accounts"]))
@@ -384,20 +446,20 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         P.trae_routing.save_rules(P.ACCOUNTS_DIR, [{"model": model}])
         realms = []
 
-        def raw(payload, target_realm=None, **kwargs):
+        def opener(payload, target_realm=None, **kwargs):
             realms.append(target_realm)
             if target_realm == "intl":
                 limit = P.ProviderRateLimit(3004, "fixture rate limit")
                 P._note_provider_quota(intl, limit, model)
                 raise limit
-            raise RuntimeError("raw fixture intentionally stopped")
+            raise RuntimeError("opener fixture intentionally stopped")
 
-        self.raw.side_effect = raw
+        self.opener.side_effect = opener
         choose = mock.Mock(side_effect=lambda options: options[-1])
         with mock.patch.multiple(P, POOL=pool, CURRENT_REALM="cn"), \
                 mock.patch.object(P.random, "choice", choose):
             status, body = self.post("/v1/chat/completions", model)
-            self.assertEqual(status, 502, body)  # fixture stops before upstream I/O
+            self.assertEqual(status, 502, body)  # opener fixture stops before upstream I/O
             self.assertEqual(realms, ["intl", "cn"])
             self.assertTrue(intl.quota_cooling(model))
             self.assertTrue(intl.ready("other-model"))
@@ -416,7 +478,7 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
             handler._effective_realm(model)
             self.assertEqual(handler._routing_fallbacks, ())
             realms.clear()
-            self.raw.reset_mock()
+            self.opener.reset_mock()
             status, body = self.post("/v1/chat/completions", model)
             self.assertEqual(status, 429, body)
             error = json.loads(body)["error"]
@@ -452,6 +514,7 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
                 "groups": ["team"], "key_ids": ["test-key"]}
         P.trae_routing.save_rules(P.ACCOUNTS_DIR, [rule])
         self.entry = {"id": "test-key"}
+        self.opener.side_effect = RuntimeError("opener fixture intentionally stopped")
         expected = {"picked", "grouped"}
         preview = P.trae_routing.preview(P.ACCOUNTS_DIR, pool.accounts, rule["model"], key=self.entry)
         self.assertEqual({a["uid"] for a in preview["eligible_accounts"]}, expected)
@@ -461,13 +524,13 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
                                 ("/v1/messages", {"max_tokens": 32})):
                 with self.subTest(path=path):
                     status, body = self.post(path, rule["model"], **extra)
-                    self.assertEqual(status, 502, body)  # fixture stops before upstream I/O
-                    self.assertEqual(self.raw.call_args.kwargs["target_realm"], "intl")
-                    self.assertEqual(self.raw.call_args.kwargs["allowed_uids"], expected)
+                    self.assertEqual(status, 502, body)  # opener fixture stops before account lookup
+                    self.assertEqual(self.opener.call_args.kwargs["target_realm"], "intl")
+                    self.assertEqual(self.opener.call_args.kwargs["allowed_uids"], expected)
             self.entry = {"id": "different-key"}
-            self.raw.reset_mock()
+            self.opener.reset_mock()
             self.post("/v1/responses", rule["model"], input="hi")
-            self.assertIsNone(self.raw.call_args.kwargs["allowed_uids"])
+            self.assertIsNone(self.opener.call_args.kwargs["allowed_uids"])
         pool.affinity.bind("pinned", "outside")
         picked = pool.pick_for_session(realm="intl", session_key="pinned", allowed_uids=expected)
         self.assertIn(picked.uid, expected)
@@ -491,9 +554,10 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         preview = P.trae_routing.preview(P.ACCOUNTS_DIR, pool.accounts, model, panel_refs=True)
         self.assertEqual([a["uid"] for a in preview["eligible_accounts"]], [intl_panel["uidHash"]])
         with mock.patch.object(P, "POOL", pool):
+            self.opener.side_effect = RuntimeError("opener fixture intentionally stopped")
             self.post("/v1/chat/completions", model)
-            self.assertEqual(self.raw.call_args.kwargs["allowed_uids"], {intl.uid})
-            self.assertEqual(self.raw.call_args.kwargs["target_realm"], "intl")
+            self.assertEqual(self.opener.call_args.kwargs["allowed_uids"], {intl.uid})
+            self.assertEqual(self.opener.call_args.kwargs["target_realm"], "intl")
         pool.accounts.append(P.trae_accounts.Account(
             {"uid": "other-4117", "realm": "intl", "token": "fixture-token"}))
         ambiguous = P.trae_routing.resolve(P.ACCOUNTS_DIR, pool.accounts, model)
@@ -505,7 +569,7 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
     def test_banned_alias_and_canonical_model_block_all_spellings(self):
         for banned in ("Doubao-Seed-Code", "Seed-Code"):
             with mock.patch.object(P.trae_settings, "banned_models", return_value=[banned.lower()]):
-                for path in ("/v1/chat/completions", "/v1/agent/chat"):
+                for path in ("/v1/chat/completions", "/v1/agent/chat", "/v1/responses"):
                     for model in ("Seed-Code-solo", "Doubao-Seed-Code"):
                         with self.subTest(path=path, banned=banned, model=model):
                             status, body = self.post(path, model)
@@ -539,14 +603,226 @@ class SoloHTTP(_TransportFixture, unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_intl_realm_binding_stops_cn_transport(self):
+        # Every SOLO model is CN-only, not just the agent-only pair.
         self.entry["realm"] = "intl"
-        for path in ("/v1/chat/completions", "/v1/agent/chat"):
-            with self.subTest(path=path):
-                status, body = self.post(path, "Qwen3.8-Flash-solo")
-                self.assertEqual(status, 400, body)
-                self.assertIn("国内版", body)
+        for path in ("/v1/chat/completions", "/v1/agent/chat", "/v1/responses"):
+            for model in ("Qwen3.8-Flash-solo", "GLM-5.3", "glm-5.3"):
+                with self.subTest(path=path, model=model):
+                    status, body = self.post(path, model)
+                    self.assertEqual(status, 400, body)
+                    self.assertIn("国内版", body)
         self.pool.pick.assert_not_called()
         self.assertEqual(self.requests, [])
+
+    def test_provider_business_codes_keep_their_http_class(self):
+        for code, status, kind in ((4008, 429, "quota_exceeded"),
+                                   (4015, 403, "risk_control"),
+                                   (4019, 403, "risk_control")):
+            with self.subTest(code=code):
+                for path in ("/v1/chat/completions", "/v1/agent/chat"):
+                    self.frames = solo_frames({"code": code, "message": "fixture refusal"})
+                    before = len(self.requests)
+                    status_code, body = self.post(path, "GLM-5.3")
+                    self.assertEqual(status_code, status, body)
+                    error = json.loads(body)["error"]
+                    self.assertEqual((error["code"], error["type"]), (code, kind))
+                    self.assertNotIn("fixture refusal", json.dumps(error))
+                    self.assertEqual(len(self.requests), before + 1)
+                    self.assertEqual(self.http_closed(), True)
+        P.record_usage.assert_not_called()
+        self.raw.assert_not_called()
+
+    def http_closed(self):
+        return all(response.closed for response in self.responses)
+
+
+def solo_frames(*objects):
+    return b"".join(("data: " + json.dumps(obj) + "\n\n").encode() for obj in objects)
+
+
+def response_events(body):
+    return [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
+
+
+class SoloResponses(unittest.TestCase):
+    def setUp(self):
+        self.http = SoloHTTP("runTest")
+        self.addCleanup(self.http.doCleanups)
+        self.http.setUp()
+
+    def post(self, **kwargs):
+        return self.http.post("/v1/responses", "GLM-5.3", **kwargs)
+
+    def test_text_arrives_before_the_upstream_finishes(self):
+        release = threading.Event()
+
+        class Paused(io.BytesIO):
+            def __iter__(self):
+                yield b'data:{"response":"first"}\n'
+                if not release.wait(3):
+                    raise TimeoutError("client did not receive the first delta")
+                yield b'data:{"response":" second","finish_reason":"stop"}\n'
+
+        upstream = Paused()
+        with mock.patch.object(P.urllib.request, "urlopen", return_value=upstream):
+            conn = http.client.HTTPConnection(*self.http.server.server_address, timeout=5)
+            try:
+                conn.request("POST", "/v1/responses", json.dumps({"model": "GLM-5.3", "input": "hi", "stream": True}))
+                with conn.getresponse() as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.getheader("X-Trae-Realm"), "cn")
+                    for line in resp:
+                        if line.startswith(b"data:"):
+                            event = json.loads(line[5:])
+                            if event["type"] == "response.output_text.delta":
+                                self.assertEqual(event["delta"], "first")
+                                break
+                    else:
+                        self.fail("no text arrived while the provider was paused")
+                    release.set()
+                    end = response_events(resp.read().decode())[-1]
+                    self.assertEqual(end["type"], "response.completed")
+                    self.assertEqual(end["response"]["output_text"], "first second")
+                    self.assertNotIn("usage", end["response"])
+            finally:
+                release.set()
+                conn.close()
+        self.assertTrue(wait_closed(upstream))
+
+    def test_function_and_freeform_tools_round_trip_with_names_and_ids(self):
+        raw_input = "hello\n世界"
+        schema = {"type": "object", "properties": {"n": {"type": "integer"}}}
+        tools = [{"type": "function", "name": "read", "parameters": schema},
+                 {"type": "namespace", "name": "editor", "tools": [
+                     {"type": "custom", "name": "write", "format": {"type": "text"}}]}]
+        first = {"type": "message", "role": "developer", "content": "Use the tools"}
+        for streaming in (False, True):
+            with self.subTest(stream=streaming):
+                self.http.frames = solo_frames(
+                    {"tool_calls": [{"index": 1, "id": "custom-1", "function_call": {
+                        "name": "editor__write", "arguments": '{"input":'}},
+                                    {"index": 0, "id": "fn-1", "function_call": {
+                                        "name": "read", "arguments": '{"n":'}}]},
+                    {"tool_calls": [{"index": 0, "function_call": {"arguments": "2}"}},
+                                    {"index": 1, "function_call": {"arguments": json.dumps(raw_input) + "}"}}]},
+                    {"finish_reason": "tool_calls", **USAGE})
+                code, body = self.post(stream=streaming, tools=tools, input=[first, {"role": "user", "content": "go"}])
+                self.assertEqual(code, 200, body)
+                if streaming:
+                    events = response_events(body)
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                    response = events[-1]["response"]
+                else:
+                    response = json.loads(body)
+                fn, custom = response["output"]
+                self.assertEqual((fn["type"], fn["name"], fn["call_id"], json.loads(fn["arguments"])),
+                                 ("function_call", "read", "fn-1", {"n": 2}))
+                self.assertEqual((custom["type"], custom["namespace"], custom["name"], custom["call_id"], custom["input"]),
+                                 ("custom_tool_call", "editor", "write", "custom-1", raw_input))
+                self.assertEqual(response["usage"]["total_tokens"], 5)
+                if streaming:
+                    for typ, item, value in (("function_call_arguments", fn, fn["arguments"]),
+                                             ("custom_tool_call_input", custom, raw_input)):
+                        deltas = [e for e in events if e["type"] == "response." + typ + ".delta"]
+                        self.assertEqual("".join(e["delta"] for e in deltas), value)
+                        self.assertTrue(all(e["item_id"] == item["id"] for e in deltas))
+                sent = json.loads(self.http.requests[-1].data)
+                self.assertEqual([t["function"]["name"] for t in sent["tools"]], ["read", "editor__write"])
+                self.assertEqual(json.loads(sent["tools"][0]["function"]["parameters"]), schema)
+                self.assertEqual(sent["messages"][0]["role"], "system")
+                self.http.frames = SUCCESS
+                history = [first, fn, custom, {"type": "function_call_output", "call_id": "fn-1", "output": "read ok"},
+                           {"type": "custom_tool_call_output", "call_id": "custom-1", "output": "write ok"}]
+                code, body = self.post(input=history, tools=tools)
+                self.assertEqual(code, 200, body)
+                messages = json.loads(self.http.requests[-1].data)["messages"]
+                self.assertEqual([(m["name"], m["tool_call_id"]) for m in messages if m["role"] == "tool"],
+                                 [("read", "fn-1"), ("editor__write", "custom-1")])
+                self.assertEqual(json.loads(messages[1]["tool_calls"][1]["function_call"]["arguments"]), {"input": raw_input})
+
+    def test_malformed_usage_frame_still_terminates_the_stream(self):
+        self.http.frames = solo_frames(
+            {"response": "ok", "prompt_tokens": {"bad": 1},
+             "completion_tokens": 2, "total_tokens": 3, "finish_reason": "stop"})
+        status, body = self.post(stream=True, input="hi")
+        self.assertEqual(status, 200, body)
+        events = response_events(body)
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(events[-1]["response"]["output_text"], "ok")
+        self.assertNotIn("usage", events[-1]["response"])
+
+    def test_partial_streams_fail_once_without_executable_tools(self):
+        for tail in (({"code": 4001, "message": "provider error"},), (),
+                     ({"tool_calls": [{"function_call": {"name": "read", "arguments": '{"n":'}}]}, {"finish_reason": "stop"}),
+                     ({"tool_calls": [{"function_call": {"name": "read", "arguments": "{}"}}]}, {"finish_reason": "length"})):
+            with self.subTest(tail=tail):
+                self.http.frames = solo_frames({"response": "partial"}, *tail)
+                before = len(self.http.requests)
+                code, body = self.post(stream=True, input="hi")
+                self.assertEqual(code, 200, body)
+                events = response_events(body)
+                self.assertEqual([e["type"] for e in events if e["type"] in
+                                  ("response.completed", "response.incomplete", "response.failed")], ["response.failed"])
+                self.assertEqual(events[0]["response"]["id"], events[-1]["response"]["id"])
+                self.assertEqual([e["sequence_number"] for e in events], list(range(1, len(events) + 1)))
+                self.assertFalse(any(e.get("item", {}).get("type") in ("function_call", "custom_tool_call") for e in events))
+                self.assertEqual(len(self.http.requests), before + 1)
+                self.assertTrue(wait_closed(self.http.responses[-1]))
+        P.record_usage.assert_not_called()
+
+    def test_retry_before_output_keeps_solo_transport_and_response_id(self):
+        for stream in (True, False):
+            first = io.BytesIO(solo_frames({"code": 3003, "message": "upstream unavailable"}))
+            second = io.BytesIO(SUCCESS)
+            with self.subTest(stream=stream), mock.patch.object(
+                    P.urllib.request, "urlopen", side_effect=[first, second]) as opened, mock.patch.object(P.time, "sleep"):
+                status, body = self.post(input="retry", stream=stream)
+                self.assertEqual(status, 200, body)
+                self.assertEqual([call.args[0].full_url for call in opened.call_args_list], [ENDPOINT, ENDPOINT])
+                self.assertTrue(wait_closed(first))
+                self.assertTrue(wait_closed(second))
+                if stream:
+                    events = response_events(body)
+                    starts = [e["response"]["id"] for e in events if e["type"] == "response.created"]
+                    self.assertEqual(starts, [events[-1]["response"]["id"]])
+                    self.assertEqual([e["sequence_number"] for e in events], list(range(1, len(events) + 1)))
+                    self.assertEqual(events[-1]["type"], "response.completed")
+                else:
+                    self.assertEqual(json.loads(body)["output_text"], "fixture reply")
+
+    def test_length_limit_on_plain_text_returns_incomplete(self):
+        self.http.frames = solo_frames({"response": "short", "finish_reason": "length"})
+        for streaming in (True, False):
+            status, body = self.post(stream=streaming, input="hi")
+            self.assertEqual(status, 200)
+            if streaming:
+                last = response_events(body)[-1]
+                self.assertEqual(last["type"], "response.incomplete")
+                obj = last["response"]
+            else:
+                obj = json.loads(body)
+            self.assertEqual((obj["status"], obj["incomplete_details"]["reason"]), ("incomplete", "max_output_tokens"))
+
+    def test_context_key_quota_and_invalid_images_stop_before_upstream(self):
+        with mock.patch.object(P.trae_settings, "model_context", return_value={"glm-5.3": "1"}):
+            status, body = self.post(input="some words")
+            self.assertEqual(status, 400, body)
+            self.assertIn("context budget", body)
+        self.http.entry["models"] = [SEED]
+        self.assertEqual(self.post(input="hi")[0], 400)
+        self.http.entry.clear()
+        self.http.pool.guard.return_value = (False, "daily_token_limit", "daily limit")
+        status, body = self.post(input="hi")
+        self.assertEqual(status, 429, body)
+        self.http.pool.guard.return_value = (True, "", "")
+        img = {"role": "user", "content": [{"type": "input_image", "image_url": "https://example.invalid/image"}]}
+        # GLM-5.3 does not read images on the SOLO channel and gets the official placeholder
+        # here; a vision-capable SOLO model still rejects a remote URL before the upstream.
+        self.assertEqual(self.http.post("/v1/responses", "Seed-Code", input=[img], stream=True)[0], 400)
+        self.assertEqual(self.post(input="next", previous_response_id="unknown")[0], 400)
+        self.assertEqual(self.post(input=[])[0], 400)
+        self.assertEqual(self.post(input=[{"type": "function_call_output", "call_id": "missing", "output": "x"}])[0], 400)
+        self.assertEqual(self.http.requests, [])
 
 
 class ExpiringCreditsRouting(unittest.TestCase):
